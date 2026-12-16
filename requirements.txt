@@ -1,0 +1,5 @@
+Flask==3.0.3
+Flask-Cors==4.0.1
+numpy==2.5.5
+opencv-python==5.1.0.95
+pillow==13.0.0
