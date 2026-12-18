@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: repixel-ai-service
+    runtime: python
+    # Real-ESRGAN (PyTorch + RRDBNet) requires >= 2 GB RAM on CPU.
+    # Free (512 MB) and Starter (512 MB) plans will OOM-kill (SIGKILL -> HTTP 502).
+    plan: standard
+    region: oregon
+    buildCommand: >-
+      pip install --upgrade pip &&
+      pip install torch>=2.4.0 torchvision>=0.19.0 --index-url https://download.pytorch.org/whl/cpu &&
+      pip install -r requirements.txt &&
+      python download_models.py
+    startCommand: gunicorn -c gunicorn.conf.py app:app
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: AI_SERVICE_SECRET
+        sync: false
+      - key: REPIXEL_DEVICE
+        value: cpu
+      - key: REPIXEL_PRELOAD_MODELS
+        value: "false"
+      - key: REPIXEL_MAX_LOADED_MODELS
+        value: "1"
+      - key: REPIXEL_TILE_PAD
+        value: "16"
+      - key: REPIXEL_MAX_INPUT_DIM
+        value: "4096"
+      - key: REPIXEL_MAX_OUTPUT_DIM
+        value: "12000"
+      - key: REPIXEL_PROCESSING_TIMEOUT_SEC
+        value: "300"
+      - key: REPIXEL_MIN_AVAILABLE_RAM_MB
+        value: "350"
+      - key: GUNICORN_TIMEOUT
+        value: "330"
+      - key: GUNICORN_THREADS
+        value: "2"
+      - key: LOG_LEVEL
+        value: INFO

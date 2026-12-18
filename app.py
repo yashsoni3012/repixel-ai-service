@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -20,15 +21,18 @@ from upscaler import RealESRGANManager, UpscalerError, cleanup_stale_temp_files
 from color_enhancer import ColorEnhanceError, ColorEnhancer, parse_mode, parse_strength
 
 
-def load_env_file(path: Path) -> None:
+def load_env_file(path: Path, ignore_keys: set[str] | None = None) -> None:
     if not path.exists():
         return
+    skip = ignore_keys or set()
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
+        if key in skip:
+            continue
         value = value.strip().strip('"').strip("'")
         if key and not os.environ.get(key):
             os.environ[key] = value
@@ -36,7 +40,7 @@ def load_env_file(path: Path) -> None:
 
 BASE_DIR = Path(__file__).resolve().parent
 load_env_file(BASE_DIR / ".env")
-load_env_file(BASE_DIR.parent / "repixel-server" / ".env")
+load_env_file(BASE_DIR.parent / "repixel-server" / ".env", ignore_keys={"PORT"})
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -45,10 +49,16 @@ logging.basicConfig(
 logger = logging.getLogger("repixel.ai_service")
 
 AI_SERVICE_SECRET = os.environ.get("AI_SERVICE_SECRET", "").strip()
-PORT = int(os.environ.get("AI_SERVICE_PORT", "8000"))
+PORT = int(os.environ.get("AI_SERVICE_PORT") or os.environ.get("PORT") or "8000")
 MAX_TIMESTAMP_SKEW_SECONDS = 300
 MAX_DOWNLOAD_BYTES = int(os.environ.get("REPIXEL_MAX_INPUT_BYTES", str(30 * 1024 * 1024)))
+MAX_CONCURRENT_UPSCALE_WAITERS = max(1, int(os.environ.get("REPIXEL_MAX_WAITING_REQUESTS", "2")))
+UPSCALE_QUEUE_WAIT_SEC = max(5, int(os.environ.get("REPIXEL_QUEUE_WAIT_SEC", "90")))
 SUPPORTED_OUTPUT_FORMATS = {"PNG", "JPEG", "JPG", "WEBP"}
+
+_upscale_admission_sem = threading.BoundedSemaphore(MAX_CONCURRENT_UPSCALE_WAITERS)
+_upscale_state_lock = threading.Lock()
+_active_upscale_requests = 0
 
 app = Flask(__name__)
 
@@ -100,6 +110,11 @@ def verify_hmac_signature(raw_body: bytes, timestamp: str, signature: str) -> tu
 
 
 def fetch_input_image(image_url: str) -> tuple[Image.Image, str]:
+    img, source_fmt, _ = fetch_input_image_with_timings(image_url)
+    return img, source_fmt
+
+
+def fetch_input_image_with_timings(image_url: str) -> tuple[Image.Image, str, dict[str, float]]:
     parsed = urllib.parse.urlparse(str(image_url))
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise UpscalerError(
@@ -108,12 +123,15 @@ def fetch_input_image(image_url: str) -> tuple[Image.Image, str]:
             status_code=400,
         )
 
+    t_dl = time.perf_counter()
     req = urllib.request.Request(
         image_url,
-        headers={"User-Agent": "RePixel-AI-Service/2.1"},
+        headers={"User-Agent": "RePixel-AI-Service/2.2"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = resp.read(MAX_DOWNLOAD_BYTES + 1)
+    download_ms = round((time.perf_counter() - t_dl) * 1000, 1)
+
     if len(data) > MAX_DOWNLOAD_BYTES:
         raise UpscalerError(
             "INPUT_FILE_TOO_LARGE",
@@ -123,12 +141,15 @@ def fetch_input_image(image_url: str) -> tuple[Image.Image, str]:
     if not data:
         raise UpscalerError("EMPTY_IMAGE", "Input image file is empty.", status_code=400)
 
+    t_dec = time.perf_counter()
     img = Image.open(io.BytesIO(data))
     img.load()
+    decode_ms = round((time.perf_counter() - t_dec) * 1000, 1)
+
     source_format = (img.format or "PNG").upper()
     if source_format == "JPG":
         source_format = "JPEG"
-    return img, source_format
+    return img, source_format, {"downloadMs": download_ms, "decodeMs": decode_ms}
 
 
 def pil_to_cv2_bgr(img: Image.Image) -> np.ndarray:
@@ -160,14 +181,16 @@ def encode_pil_to_base64(
     if fmt == "JPEG":
         if img.mode != "RGB" and img.mode != "L":
             img = img.convert("RGB")
-        save_kwargs = {"quality": 95, "optimize": True}
+        # 4:4:4 chroma subsampling prevents color bleeding along fine text & sharp edges
+        save_kwargs = {"quality": 95, "subsampling": 0}
     elif fmt == "WEBP":
         if img.mode in ("RGBA", "LA"):
-            save_kwargs = {"lossless": True, "quality": 95, "method": 4}
+            save_kwargs = {"lossless": True, "quality": 95, "method": 3}
         else:
-            save_kwargs = {"quality": 95, "method": 4}
+            save_kwargs = {"quality": 95, "method": 3}
     else:
-        save_kwargs = {"optimize": True}
+        # Avoid slow PIL optimize=True brute-force zlib sweep on large upscaled PNGs
+        save_kwargs = {"compress_level": 3}
 
     if icc_profile and fmt in ("PNG", "JPEG", "WEBP"):
         save_kwargs["icc_profile"] = icc_profile
@@ -175,13 +198,20 @@ def encode_pil_to_base64(
     buf = io.BytesIO()
     img.save(buf, format=fmt, **save_kwargs)
 
-    # Guard against cloud storage free-tier 10MB limit for very large opaque PNGs
+    # Guard against cloud storage free-tier 10MB limit for very large opaque PNGs/JPEGs
     raw_bytes = buf.getvalue()
-    if len(raw_bytes) > 9 * 1024 * 1024 and fmt == "PNG" and img.mode not in ("RGBA", "LA", "PA"):
+    if len(raw_bytes) > 8.5 * 1024 * 1024 and fmt == "JPEG":
+        fallback_buf = io.BytesIO()
+        jpg_kwargs: dict = {"quality": 92, "optimize": True}
+        if icc_profile:
+            jpg_kwargs["icc_profile"] = icc_profile
+        img.save(fallback_buf, format="JPEG", **jpg_kwargs)
+        raw_bytes = fallback_buf.getvalue()
+    elif len(raw_bytes) > 9 * 1024 * 1024 and fmt == "PNG" and img.mode not in ("RGBA", "LA", "PA"):
         fmt = "JPEG"
         fallback_buf = io.BytesIO()
         jpg_img = img if img.mode in ("RGB", "L") else img.convert("RGB")
-        jpg_kwargs: dict = {"quality": 95, "optimize": True}
+        jpg_kwargs = {"quality": 95, "subsampling": 0}
         if icc_profile:
             jpg_kwargs["icc_profile"] = icc_profile
         jpg_img.save(fallback_buf, format="JPEG", **jpg_kwargs)
@@ -348,16 +378,24 @@ def health():
         upscaler_manager.config.temp_dir,
         upscaler_manager.config.temp_max_age_sec,
     )
+    upscaler_health = upscaler_manager.health_status()
+    with _upscale_state_lock:
+        active_reqs = _active_upscale_requests
     return jsonify(
         {
-            "status": "ok",
+            "status": "ok" if upscaler_health.get("ready", True) else "degraded",
             "service": "repixel-ai-service",
-            "version": "2.1.0",
+            "version": "2.2.0",
             "secretConfigured": bool(AI_SERVICE_SECRET),
             "tools": list(ACTIVE_TOOL_ENDPOINTS),
             "endpoints": [f"/api/ai/{key}" for key in ACTIVE_TOOL_ENDPOINTS],
             "supportsDynamicEndpoints": False,
-            "upscaler": upscaler_manager.health_status(),
+            "upscaler": upscaler_health,
+            "concurrency": {
+                "activeUpscaleRequests": active_reqs,
+                "maxWaitingRequests": MAX_CONCURRENT_UPSCALE_WAITERS,
+                "queueWaitSec": UPSCALE_QUEUE_WAIT_SEC,
+            },
             "colorEnhancer": color_enhancer.health_status(),
         }
     )
@@ -495,7 +533,10 @@ def handle_upscale():
     if not input_url:
         return jsonify({"code": "MISSING_INPUT_URL", "message": "inputImageUrl is required"}), 400
 
+    global _active_upscale_requests
     settings = payload.get("settings") or {}
+    acquired = False
+    t_req_start = time.perf_counter()
     try:
         scale = parse_upscale_factor(settings)
         req_format = str(settings.get("outputFormat", "")).upper().strip()
@@ -506,19 +547,41 @@ def handle_upscale():
                 status_code=400,
             )
 
-        input_img, source_fmt = fetch_input_image(input_url)
-        result = upscaler_manager.upscale_image(input_img, scale=scale)
+        acquired = _upscale_admission_sem.acquire(timeout=UPSCALE_QUEUE_WAIT_SEC)
+        if not acquired:
+            raise UpscalerError(
+                "AI_WORKER_BUSY",
+                "The upscaling worker is currently busy processing other images. Please retry shortly.",
+                status_code=503,
+                retryable=True,
+            )
+        with _upscale_state_lock:
+            _active_upscale_requests += 1
+
+        input_img, source_fmt, io_timings = fetch_input_image_with_timings(input_url)
+        result = upscaler_manager.upscale_image(input_img, scale=scale, source_format=source_fmt)
+        del input_img
         out_img = result["image"]
 
         desired_fmt = req_format or (source_fmt if source_fmt in ("PNG", "JPEG", "WEBP") else "PNG")
         if result["hasAlpha"] and desired_fmt == "JPEG":
             desired_fmt = "PNG"
 
+        t_enc = time.perf_counter()
         output_b64, final_fmt = encode_pil_to_base64(
             out_img,
             desired_fmt,
             icc_profile=result.get("iccProfile"),
         )
+        encode_ms = round((time.perf_counter() - t_enc) * 1000, 1)
+        total_ms = round((time.perf_counter() - t_req_start) * 1000, 1)
+
+        timings = {
+            **io_timings,
+            **(result.get("timings") or {}),
+            "encodeMs": encode_ms,
+            "totalMs": total_ms,
+        }
 
         log_structured(
             logging.INFO,
@@ -529,12 +592,15 @@ def handle_upscale():
             device=result["device"],
             half=result["half"],
             tileSize=result["tileSize"],
+            tileCount=result.get("tileCount"),
+            deblockApplied=result.get("deblockApplied", False),
             inputSize=result["originalDimensions"],
             outputSize=result["enhancedDimensions"],
             format=final_fmt,
             hasAlpha=result["hasAlpha"],
             isGrayscale=result["isGrayscale"],
-            durationMs=result["processingDurationMs"],
+            timings=timings,
+            resources=result.get("resources"),
         )
 
         return jsonify(
@@ -546,12 +612,17 @@ def handle_upscale():
                 "upscaleFactor": scale,
                 "device": result["device"],
                 "tileSize": result["tileSize"],
+                "tileCount": result.get("tileCount"),
+                "deblockApplied": result.get("deblockApplied", False),
                 "format": final_fmt,
                 "originalDimensions": result["originalDimensions"],
                 "enhancedDimensions": result["enhancedDimensions"],
                 "width": result["enhancedDimensions"]["width"],
                 "height": result["enhancedDimensions"]["height"],
-                "processingDurationMs": result["processingDurationMs"],
+                "processingDurationMs": total_ms,
+                "timings": timings,
+                "analysis": result.get("analysis"),
+                "resources": result.get("resources"),
                 "outputBase64": output_b64,
             }
         )
@@ -594,6 +665,11 @@ def handle_upscale():
             ),
             500,
         )
+    finally:
+        if acquired:
+            with _upscale_state_lock:
+                _active_upscale_requests = max(0, _active_upscale_requests - 1)
+            _upscale_admission_sem.release()
 
 
 @app.post("/api/ai/<tool_endpoint>")
