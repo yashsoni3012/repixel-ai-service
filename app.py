@@ -2,16 +2,22 @@ import base64
 import hashlib
 import hmac
 import io
+import json
+import logging
 import os
 import re
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 import cv2
 import numpy as np
 from flask import Flask, jsonify, request
-from PIL import Image
+from PIL import Image, ImageOps
+
+from upscaler import RealESRGANManager, UpscalerError, cleanup_stale_temp_files
+from color_enhancer import ColorEnhanceError, ColorEnhancer, parse_mode, parse_strength
 
 
 def load_env_file(path: Path) -> None:
@@ -32,11 +38,41 @@ BASE_DIR = Path(__file__).resolve().parent
 load_env_file(BASE_DIR / ".env")
 load_env_file(BASE_DIR.parent / "repixel-server" / ".env")
 
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+)
+logger = logging.getLogger("repixel.ai_service")
+
 AI_SERVICE_SECRET = os.environ.get("AI_SERVICE_SECRET", "").strip()
 PORT = int(os.environ.get("AI_SERVICE_PORT", "8000"))
 MAX_TIMESTAMP_SKEW_SECONDS = 300
+MAX_DOWNLOAD_BYTES = int(os.environ.get("REPIXEL_MAX_INPUT_BYTES", str(30 * 1024 * 1024)))
+SUPPORTED_OUTPUT_FORMATS = {"PNG", "JPEG", "JPG", "WEBP"}
 
 app = Flask(__name__)
+
+# Single process-wide Real-ESRGAN manager (weights loaded once & reused across requests)
+upscaler_manager = RealESRGANManager()
+color_enhancer = ColorEnhancer()
+if os.environ.get("REPIXEL_PRELOAD_MODELS", "false").lower() == "true":
+    for _scale in (2, 4):
+        try:
+            upscaler_manager.get_model(_scale)
+        except UpscalerError as _exc:
+            logger.warning("Preload skipped for %sx model: %s", _scale, _exc.message)
+
+
+def log_structured(level: int, event: str, **fields) -> None:
+    payload = {"event": event, **fields}
+    logger.log(level, json.dumps(payload, default=str))
+
+
+def sanitize_error_message(message: str) -> str:
+    """Strip local filesystem paths so internals never leak to callers."""
+    cleaned = re.sub(r"[A-Za-z]:\\[^\s'\"]+", "[path]", str(message or ""))
+    cleaned = re.sub(r"/(?:home|usr|var|tmp|opt|root|Users)/[^\s'\"]+", "[path]", cleaned)
+    return cleaned.strip() or "Internal AI processing error"
 
 
 def verify_hmac_signature(raw_body: bytes, timestamp: str, signature: str) -> tuple[bool, str]:
@@ -63,14 +99,36 @@ def verify_hmac_signature(raw_body: bytes, timestamp: str, signature: str) -> tu
     return True, "ok"
 
 
-def fetch_input_image(image_url: str) -> Image.Image:
+def fetch_input_image(image_url: str) -> tuple[Image.Image, str]:
+    parsed = urllib.parse.urlparse(str(image_url))
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise UpscalerError(
+            "INVALID_INPUT_URL",
+            "inputImageUrl must be a valid HTTP or HTTPS URL.",
+            status_code=400,
+        )
+
     req = urllib.request.Request(
         image_url,
-        headers={"User-Agent": "RePixel-AI-Service/2.0"},
+        headers={"User-Agent": "RePixel-AI-Service/2.1"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
-        data = resp.read()
-    return Image.open(io.BytesIO(data))
+        data = resp.read(MAX_DOWNLOAD_BYTES + 1)
+    if len(data) > MAX_DOWNLOAD_BYTES:
+        raise UpscalerError(
+            "INPUT_FILE_TOO_LARGE",
+            "Input image exceeds maximum allowed file size.",
+            status_code=400,
+        )
+    if not data:
+        raise UpscalerError("EMPTY_IMAGE", "Input image file is empty.", status_code=400)
+
+    img = Image.open(io.BytesIO(data))
+    img.load()
+    source_format = (img.format or "PNG").upper()
+    if source_format == "JPG":
+        source_format = "JPEG"
+    return img, source_format
 
 
 def pil_to_cv2_bgr(img: Image.Image) -> np.ndarray:
@@ -83,27 +141,59 @@ def cv2_bgr_to_pil(bgr: np.ndarray) -> Image.Image:
     return Image.fromarray(rgb)
 
 
-def encode_pil_to_base64(img: Image.Image, output_format: str = "PNG") -> str:
+def encode_pil_to_base64(
+    img: Image.Image,
+    output_format: str = "PNG",
+    icc_profile: bytes | None = None,
+) -> tuple[str, str]:
     fmt = output_format.upper()
     if fmt == "JPG":
         fmt = "JPEG"
-    if fmt == "JPEG" and img.mode in ("RGBA", "LA", "P"):
-        img = img.convert("RGB")
+    if fmt not in ("PNG", "JPEG", "WEBP"):
+        fmt = "PNG"
+
+    # Never drop alpha channel: upgrade JPEG request to PNG if transparency is present
+    if fmt == "JPEG" and img.mode in ("RGBA", "LA", "PA"):
+        fmt = "PNG"
+
+    save_kwargs: dict = {}
+    if fmt == "JPEG":
+        if img.mode != "RGB" and img.mode != "L":
+            img = img.convert("RGB")
+        save_kwargs = {"quality": 95, "optimize": True}
+    elif fmt == "WEBP":
+        if img.mode in ("RGBA", "LA"):
+            save_kwargs = {"lossless": True, "quality": 95, "method": 4}
+        else:
+            save_kwargs = {"quality": 95, "method": 4}
+    else:
+        save_kwargs = {"optimize": True}
+
+    if icc_profile and fmt in ("PNG", "JPEG", "WEBP"):
+        save_kwargs["icc_profile"] = icc_profile
+
     buf = io.BytesIO()
-    save_kwargs = {"quality": 96} if fmt in ("JPEG", "WEBP") else {"optimize": True}
     img.save(buf, format=fmt, **save_kwargs)
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    # Guard against cloud storage free-tier 10MB limit for very large opaque PNGs
+    raw_bytes = buf.getvalue()
+    if len(raw_bytes) > 9 * 1024 * 1024 and fmt == "PNG" and img.mode not in ("RGBA", "LA", "PA"):
+        fmt = "JPEG"
+        fallback_buf = io.BytesIO()
+        jpg_img = img if img.mode in ("RGB", "L") else img.convert("RGB")
+        jpg_kwargs: dict = {"quality": 95, "optimize": True}
+        if icc_profile:
+            jpg_kwargs["icc_profile"] = icc_profile
+        jpg_img.save(fallback_buf, format="JPEG", **jpg_kwargs)
+        raw_bytes = fallback_buf.getvalue()
+
+    return base64.b64encode(raw_bytes).decode("ascii"), fmt.lower()
 
 
 def suppress_compression_artifacts(bgr: np.ndarray, denoise_strength: float) -> np.ndarray:
-    """
-    Removes JPEG blocking and chroma noise without smearing high-frequency facial/fabric textures.
-    denoise_strength is normalized in [0.0, 1.0].
-    """
     if denoise_strength <= 0.02:
         return bgr
 
-    # Chroma denoising in YCrCb removes color blotches cleanly while keeping luma crisp
     ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
     y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
     chroma_d = 5 if denoise_strength < 0.5 else 7
@@ -112,7 +202,6 @@ def suppress_compression_artifacts(bgr: np.ndarray, denoise_strength: float) -> 
     cb_ch = cv2.bilateralFilter(cb_ch, chroma_d, chroma_sigma, chroma_sigma)
     cleaned = cv2.cvtColor(cv2.merge((y_ch, cr_ch, cb_ch)), cv2.COLOR_YCrCb2BGR)
 
-    # Edge-preserving luma smoothing scaled carefully by user slider
     h_luma = 1.5 + denoise_strength * 5.5
     h_color = 2.0 + denoise_strength * 6.0
     if max(bgr.shape[:2]) <= 1800:
@@ -134,10 +223,6 @@ def super_resolve_ibp(
     iterations: int = 4,
     gain: float = 0.45,
 ) -> np.ndarray:
-    """
-    Edge-preserving Iterative Back-Projection (IBP) super-resolution.
-    Synthesizes higher pixel density while minimizing Lanczos blur and preventing ringing.
-    """
     h, w = bgr.shape[:2]
     if target_w <= w and target_h <= h:
         return bgr
@@ -151,7 +236,6 @@ def super_resolve_ibp(
         residual_hr = cv2.resize(residual_lr, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
         hr = np.clip(hr + gain * residual_hr, 0.0, 255.0)
 
-    # Smooth staircase aliasing along diagonal edges without losing crispness
     hr_u8 = hr.astype(np.uint8)
     edge_smooth = cv2.bilateralFilter(hr_u8, d=5, sigmaColor=14, sigmaSpace=14)
     return cv2.addWeighted(hr_u8, 0.72, edge_smooth, 0.28, 0)
@@ -163,10 +247,6 @@ def anti_ringing_sharpen(
     radius: float = 1.2,
     edge_threshold: float = 4.0,
 ) -> np.ndarray:
-    """
-    Multi-scale unsharp mask with local neighborhood overshoot clamping so edges become
-    crisp without producing white/black halos or broken pixelated outlines.
-    """
     if amount <= 0.01:
         return bgr
 
@@ -174,12 +254,10 @@ def anti_ringing_sharpen(
     blurred = cv2.GaussianBlur(img_f, (0, 0), sigmaX=radius, sigmaY=radius)
     detail = img_f - blurred
 
-    # Suppress sharpening on flat noise regions
     magnitude = np.abs(detail)
     mask = np.clip((magnitude - edge_threshold) / max(1.0, edge_threshold * 2.0), 0.0, 1.0)
     sharpened = img_f + detail * (amount * mask)
 
-    # Clamp overshoot within local 3x3 bounds (prevents pixel breaking & edge halos)
     kernel = np.ones((3, 3), np.uint8)
     local_min = cv2.erode(bgr, kernel).astype(np.float32) - 4.0
     local_max = cv2.dilate(bgr, kernel).astype(np.float32) + 4.0
@@ -188,27 +266,18 @@ def anti_ringing_sharpen(
 
 
 def apply_hdr_color_balance(bgr: np.ndarray, strength: float = 0.6) -> np.ndarray:
-    """
-    Natural HDR tone & white-balance enhancement:
-    - Percentile-clipped gray-world white balance
-    - Soft shadow recovery & highlight protection (no crushed blacks or blown faces)
-    - Subtle blended CLAHE + skin-safe vibrance
-    """
     img_f = bgr.astype(np.float32)
 
-    # 1. Gentle white-balance centering
     means = np.mean(img_f, axis=(0, 1))
     gray_mean = float(np.mean(means))
     gains = np.clip(gray_mean / np.maximum(means, 1.0), 0.88, 1.12)
     wb = np.clip(img_f * gains, 0.0, 255.0)
     balanced = cv2.addWeighted(wb.astype(np.uint8), 0.4 * strength, bgr, 1.0 - 0.4 * strength, 0)
 
-    # 2. Gentle shadow lift + micro-CLAHE on luminance only
     lab = cv2.cvtColor(balanced, cv2.COLOR_BGR2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
     l_f = l_ch.astype(np.float32) / 255.0
 
-    # Soft shadow recovery curve that leaves midtones/highlights natural
     shadow_lift = l_f + (0.10 * strength) * ((1.0 - l_f) ** 2.2) * l_f * 3.0
     l_lifted = np.clip(shadow_lift * 255.0, 0.0, 255.0).astype(np.uint8)
 
@@ -218,7 +287,6 @@ def apply_hdr_color_balance(bgr: np.ndarray, strength: float = 0.6) -> np.ndarra
 
     merged = cv2.cvtColor(cv2.merge((l_final, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
 
-    # 3. Selective vibrance boost (protects already-saturated skin tones)
     hsv = cv2.cvtColor(merged, cv2.COLOR_BGR2HSV).astype(np.float32)
     sat = hsv[:, :, 1] / 255.0
     vibrance_gain = 1.0 + (0.16 * strength) * (1.0 - sat)
@@ -226,100 +294,12 @@ def apply_hdr_color_balance(bgr: np.ndarray, strength: float = 0.6) -> np.ndarra
     return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
 
-def process_enhance(img: Image.Image, settings: dict) -> Image.Image:
-    bgr = pil_to_cv2_bgr(img)
-    h, w = bgr.shape[:2]
-
-    denoise_raw = settings.get("denoiseLevel", settings.get("noiseReduction"))
-    if denoise_raw is not None:
-        denoise_strength = max(0.0, min(1.0, float(denoise_raw) / 100.0))
-    else:
-        denoise_strength = max(0.0, min(1.0, float(settings.get("denoiseStrength", 0.35))))
-
-    quality_mode = str(settings.get("quality", settings.get("mode", "high"))).lower()
-    if quality_mode not in ("balanced", "high", "ultra"):
-        quality_mode = "high"
-
-    # Stage 1: Clean compression artifacts & chroma noise before adding pixels
-    cleaned = suppress_compression_artifacts(bgr, denoise_strength)
-
-    # Stage 2: Super-resolution pixel synthesis so low/medium-res photos gain real resolution
-    max_dim = max(w, h)
-    if quality_mode == "ultra":
-        scale = 2.0 if max_dim >= 900 else 2.5
-        ibp_iters = 5
-        sharpen_amt = 0.65
-    elif quality_mode == "high":
-        scale = 2.0 if max_dim <= 2048 else 1.5
-        ibp_iters = 4
-        sharpen_amt = 0.52
-    else:  # balanced
-        scale = 1.5 if max_dim < 1600 else 1.0
-        ibp_iters = 3
-        sharpen_amt = 0.38
-
-    target_w = min(4096, max(w, int(round(w * scale))))
-    target_h = min(4096, max(h, int(round(h * scale))))
-    upscaled = super_resolve_ibp(cleaned, target_w, target_h, iterations=ibp_iters, gain=0.45)
-
-    # Stage 3: HDR Color Enhancement (only applied meaningfully when enabled)
-    color_boost = bool(
-        settings.get("colorBoost")
-        or settings.get("hdrColorEnhancement")
-        or settings.get("colorCorrection")
-    )
-    if color_boost:
-        toned = apply_hdr_color_balance(
-            upscaled,
-            strength=0.75 if quality_mode == "ultra" else 0.55,
-        )
-    else:
-        toned = apply_hdr_color_balance(upscaled, strength=0.18)
-
-    # Stage 4: Anti-ringing edge-clamped micro-sharpening
-    user_sharpen = settings.get("sharpen")
-    if user_sharpen is not None:
-        sharpen_amt = max(0.15, min(0.85, float(user_sharpen)))
-
-    final_bgr = anti_ringing_sharpen(toned, amount=sharpen_amt, radius=1.15, edge_threshold=3.5)
-    return cv2_bgr_to_pil(final_bgr)
-
-
-def process_upscale(img: Image.Image, settings: dict) -> Image.Image:
-    scale = 4 if int(settings.get("scale", settings.get("upscaleFactor", 2))) == 4 else 2
-    bgr = pil_to_cv2_bgr(img)
-    h, w = bgr.shape[:2]
-
-    # Clean source compression noise before magnifying 2x/4x
-    cleaned = suppress_compression_artifacts(bgr, denoise_strength=0.28)
-
-    max_dim = 6000
-    # Progressive 2x stages avoid Lanczos ringing and keep curves silky smooth
-    step1_w = min(max_dim, w * 2)
-    step1_h = min(max_dim, h * 2)
-    stage1 = super_resolve_ibp(cleaned, step1_w, step1_h, iterations=4, gain=0.45)
-    stage1 = anti_ringing_sharpen(stage1, amount=0.35, radius=1.0, edge_threshold=3.5)
-
-    if scale == 4:
-        final_w = min(max_dim, w * 4)
-        final_h = min(max_dim, h * 4)
-        stage2 = super_resolve_ibp(stage1, final_w, final_h, iterations=3, gain=0.38)
-        final_bgr = anti_ringing_sharpen(stage2, amount=0.42, radius=1.1, edge_threshold=3.5)
-    else:
-        final_bgr = anti_ringing_sharpen(stage1, amount=0.45, radius=1.1, edge_threshold=3.5)
-
-    if settings.get("faceEnhance"):
-        final_bgr = apply_frequency_separated_portrait(final_bgr, fidelity=0.72)
-
-    return cv2_bgr_to_pil(final_bgr)
-
-
 def process_restore_photo(img: Image.Image, settings: dict) -> Image.Image:
+    img = ImageOps.exif_transpose(img)
     bgr = pil_to_cv2_bgr(img)
     h, w = bgr.shape[:2]
 
     if settings.get("scratchRemoval", True):
-        # Targeted outlier dust/scratch repair: only replace pixels that differ strongly from median
         median = cv2.medianBlur(bgr, 3)
         diff = np.max(np.abs(bgr.astype(np.int16) - median.astype(np.int16)), axis=2)
         scratch_mask = (diff > 26).astype(np.uint8)
@@ -344,210 +324,290 @@ def process_restore_photo(img: Image.Image, settings: dict) -> Image.Image:
     return cv2_bgr_to_pil(final_bgr)
 
 
-def apply_frequency_separated_portrait(bgr: np.ndarray, fidelity: float = 0.7) -> np.ndarray:
-    """
-    Frequency separation: smooths skin blemishes in the low-frequency layer while
-    preserving and subtly crispening natural high-frequency hair/eye/lash textures.
-    """
-    fidelity = max(0.3, min(0.95, float(fidelity)))
-    low_freq = cv2.bilateralFilter(bgr, d=9, sigmaColor=36, sigmaSpace=36)
-    high_freq = bgr.astype(np.float32) - cv2.GaussianBlur(bgr.astype(np.float32), (0, 0), 2.0)
-
-    detail_gain = 0.85 + fidelity * 0.45
-    recombined = np.clip(low_freq.astype(np.float32) + high_freq * detail_gain, 0.0, 255.0).astype(
-        np.uint8
-    )
-    return cv2.addWeighted(recombined, fidelity, bgr, 1.0 - fidelity, 0)
-
-
-def process_restore_face(img: Image.Image, settings: dict) -> Image.Image:
-    bgr = pil_to_cv2_bgr(img)
-    h, w = bgr.shape[:2]
-    fidelity = max(0.3, min(0.95, float(settings.get("fidelityWeight", 0.7))))
-
-    cleaned = suppress_compression_artifacts(bgr, denoise_strength=0.3)
-
-    if settings.get("upscaleBackground", True) and max(w, h) < 1600:
-        cleaned = super_resolve_ibp(
-            cleaned,
-            min(3200, w * 2),
-            min(3200, h * 2),
-            iterations=4,
-            gain=0.45,
-        )
-
-    portrait = apply_frequency_separated_portrait(cleaned, fidelity=fidelity)
-    toned = apply_hdr_color_balance(portrait, strength=0.35)
-    final_bgr = anti_ringing_sharpen(toned, amount=0.45, radius=1.1, edge_threshold=3.5)
-    return cv2_bgr_to_pil(final_bgr)
-
-
-def process_remove_background(img: Image.Image, settings: dict) -> Image.Image:
-    bgr = pil_to_cv2_bgr(img)
-    h, w = bgr.shape[:2]
-
-    scale = min(1.0, 640.0 / max(h, w))
-    small_w = max(32, int(w * scale))
-    small_h = max(32, int(h * scale))
-    small_bgr = cv2.resize(bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
-
-    mask = np.zeros((small_h, small_w), np.uint8)
-    bg_model = np.zeros((1, 65), np.float64)
-    fg_model = np.zeros((1, 65), np.float64)
-
-    margin_x = max(2, int(small_w * 0.05))
-    margin_y = max(2, int(small_h * 0.05))
-    rect = (margin_x, margin_y, small_w - 2 * margin_x, small_h - 2 * margin_y)
-
-    cv2.grabCut(small_bgr, mask, rect, bg_model, fg_model, 5, cv2.GC_INIT_WITH_RECT)
-    fg_mask = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype("uint8")
-
-    # Remove tiny disconnected noise islands and fill internal holes
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel, iterations=1)
-    fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_OPEN, kernel, iterations=1)
-
-    alpha = cv2.resize(fg_mask, (w, h), interpolation=cv2.INTER_LINEAR)
-    if settings.get("alphaMatting", True):
-        # Edge-aware bilateral smoothing preserves sharp hair/collar silhouettes without blocky fringes
-        alpha = cv2.bilateralFilter(alpha, d=7, sigmaColor=40, sigmaSpace=7)
-
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    rgba = np.dstack((rgb, alpha))
-    return Image.fromarray(rgba, mode="RGBA")
-
-
-def process_denoise(img: Image.Image, settings: dict) -> Image.Image:
-    bgr = pil_to_cv2_bgr(img)
-    strength = float(settings.get("denoiseStrength", 0.6))
-    strength = max(0.1, min(1.0, strength))
-    h_luma = 3.0 + strength * 7.0
-    h_chroma = 4.0 + strength * 8.0
-    denoised = cv2.fastNlMeansDenoisingColored(
-        bgr, None, h=h_luma, hColor=h_chroma, templateWindowSize=7, searchWindowSize=21
-    )
-    final_bgr = anti_ringing_sharpen(denoised, amount=0.2, radius=1.0, edge_threshold=4.0)
-    return cv2_bgr_to_pil(final_bgr)
-
-
-def process_sharpen(img: Image.Image, settings: dict) -> Image.Image:
-    bgr = pil_to_cv2_bgr(img)
-    amount = max(0.2, min(1.5, float(settings.get("sharpen", 0.85))))
-    radius = max(0.6, min(2.5, float(settings.get("radius", 1.1))))
-    cleaned = suppress_compression_artifacts(bgr, denoise_strength=0.15)
-    sharpened = anti_ringing_sharpen(cleaned, amount=amount, radius=radius, edge_threshold=3.0)
-    return cv2_bgr_to_pil(sharpened)
-
-
-def process_hdr(img: Image.Image, settings: dict) -> Image.Image:
-    bgr = pil_to_cv2_bgr(img)
-    strength = max(0.2, min(1.0, float(settings.get("hdrStrength", 0.75))))
-    toned = apply_hdr_color_balance(bgr, strength=strength)
-    final_bgr = anti_ringing_sharpen(toned, amount=0.45, radius=1.1, edge_threshold=3.5)
-    return cv2_bgr_to_pil(final_bgr)
-
-
-def process_colorize(img: Image.Image, settings: dict) -> Image.Image:
-    bgr = pil_to_cv2_bgr(img)
-    cleaned = suppress_compression_artifacts(bgr, denoise_strength=0.35)
-    warm_strength = max(0.2, min(1.0, float(settings.get("warmth", 0.55))))
-    hsv = cv2.cvtColor(cleaned, cv2.COLOR_BGR2HSV).astype(np.float32)
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * (1.0 + 0.35 * warm_strength) + 12.0 * warm_strength, 0, 255)
-    vibrant = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-    b, g, r = cv2.split(vibrant.astype(np.float32))
-    r = np.clip(r * (1.0 + 0.06 * warm_strength), 0, 255)
-    b = np.clip(b * (1.0 - 0.04 * warm_strength), 0, 255)
-    warm = cv2.merge([b, g, r]).astype(np.uint8)
-    toned = apply_hdr_color_balance(warm, strength=0.4)
-    return cv2_bgr_to_pil(toned)
-
-
-def process_blur_background(img: Image.Image, settings: dict) -> Image.Image:
-    bgr = pil_to_cv2_bgr(img)
-    h, w = bgr.shape[:2]
-    scale = min(1.0, 640.0 / max(h, w))
-    small_w = max(32, int(w * scale))
-    small_h = max(32, int(h * scale))
-    small_bgr = cv2.resize(bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
-
-    mask = np.zeros((small_h, small_w), np.uint8)
-    bg_model = np.zeros((1, 65), np.float64)
-    fg_model = np.zeros((1, 65), np.float64)
-    margin_x = max(2, int(small_w * 0.06))
-    margin_y = max(2, int(small_h * 0.06))
-    rect = (margin_x, margin_y, small_w - 2 * margin_x, small_h - 2 * margin_y)
-
-    cv2.grabCut(small_bgr, mask, rect, bg_model, fg_model, 4, cv2.GC_INIT_WITH_RECT)
-    fg_mask = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype("uint8")
-    alpha = cv2.resize(fg_mask, (w, h), interpolation=cv2.INTER_LINEAR)
-    alpha = cv2.GaussianBlur(alpha, (15, 15), 0).astype(np.float32) / 255.0
-    alpha_3 = np.dstack([alpha, alpha, alpha])
-
-    blur_radius = max(9, int(settings.get("blurStrength", 25)) | 1)
-    blurred_bg = cv2.GaussianBlur(bgr, (blur_radius, blur_radius), 0)
-    composite = np.clip(bgr.astype(np.float32) * alpha_3 + blurred_bg.astype(np.float32) * (1.0 - alpha_3), 0, 255).astype(np.uint8)
-    return cv2_bgr_to_pil(composite)
-
-
-TOOL_HANDLERS = {
-    "enhance": (process_enhance, "PNG"),
-    "upscale": (process_upscale, "PNG"),
+LEGACY_TOOL_HANDLERS = {
     "restore-photo": (process_restore_photo, "PNG"),
-    "restore-face": (process_restore_face, "PNG"),
-    "remove-background": (process_remove_background, "PNG"),
-    "denoise": (process_denoise, "PNG"),
-    "sharpen": (process_sharpen, "PNG"),
-    "hdr": (process_hdr, "PNG"),
-    "colorize": (process_colorize, "PNG"),
-    "blur-background": (process_blur_background, "PNG"),
 }
 
+ACTIVE_TOOL_ENDPOINTS = ("upscale", "color-enhance", "restore-photo")
 
-def resolve_dynamic_tool_handler(tool_endpoint: str, tool_name: str = ""):
-    if tool_endpoint in TOOL_HANDLERS:
-        return TOOL_HANDLERS[tool_endpoint]
 
-    hint = f"{tool_endpoint} {tool_name}".lower()
-    if any(k in hint for k in ("upscal", "4x", "2x", "super", "resolu", "zoom", "enlarg")):
-        return (process_upscale, "PNG")
-    if any(k in hint for k in ("blur", "bokeh", "depth", "dof")):
-        return (process_blur_background, "PNG")
-    if any(k in hint for k in ("remove", "bg", "background", "cutout", "transparent", "eraser", "isolat")):
-        return (process_remove_background, "PNG")
-    if any(k in hint for k in ("face", "portrait", "skin", "selfie", "beauty", "retouch")):
-        return (process_restore_face, "PNG")
-    if any(k in hint for k in ("restor", "old", "scratch", "repair", "damage", "vintage")):
-        return (process_restore_photo, "PNG")
-    if any(k in hint for k in ("color", "warm", "film", "tint", "sepia")):
-        return (process_colorize, "PNG")
-    if any(k in hint for k in ("denois", "noise", "grain", "clean", "smooth")):
-        return (process_denoise, "PNG")
-    if any(k in hint for k in ("sharp", "crisp", "detail", "clarity", "focus")):
-        return (process_sharpen, "PNG")
-    if any(k in hint for k in ("hdr", "contrast", "light", "bright", "glow", "exposure", "vibran")):
-        return (process_hdr, "PNG")
-    return (process_enhance, "PNG")
+def parse_upscale_factor(settings: dict) -> int:
+    raw = settings.get("scale", settings.get("upscaleFactor", 2))
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise UpscalerError("INVALID_UPSCALE_FACTOR", "Upscale factor must be 2 or 4.", status_code=400)
+    if val not in (2, 4):
+        raise UpscalerError("INVALID_UPSCALE_FACTOR", "Upscale factor must be 2 or 4.", status_code=400)
+    return val
 
 
 @app.get("/health")
 def health():
+    cleanup_stale_temp_files(
+        upscaler_manager.config.temp_dir,
+        upscaler_manager.config.temp_max_age_sec,
+    )
     return jsonify(
         {
             "status": "ok",
             "service": "repixel-ai-service",
-            "version": "2.0.0",
+            "version": "2.1.0",
             "secretConfigured": bool(AI_SERVICE_SECRET),
-            "tools": list(TOOL_HANDLERS.keys()),
-            "endpoints": [f"/api/ai/{key}" for key in TOOL_HANDLERS.keys()],
-            "supportsDynamicEndpoints": True,
+            "tools": list(ACTIVE_TOOL_ENDPOINTS),
+            "endpoints": [f"/api/ai/{key}" for key in ACTIVE_TOOL_ENDPOINTS],
+            "supportsDynamicEndpoints": False,
+            "upscaler": upscaler_manager.health_status(),
+            "colorEnhancer": color_enhancer.health_status(),
         }
     )
 
 
+@app.post("/api/ai/color-enhance")
+def handle_color_enhance():
+    raw_body = request.get_data()
+    timestamp = request.headers.get("X-AI-Timestamp", "")
+    signature = request.headers.get("X-AI-Signature", "")
+
+    valid, reason = verify_hmac_signature(raw_body, timestamp, signature)
+    if not valid:
+        return jsonify({"code": "UNAUTHORIZED_AI_REQUEST", "message": reason}), 401
+
+    payload = request.get_json(silent=True) or {}
+    job_id = payload.get("jobId")
+    input_url = payload.get("inputImageUrl")
+    if not input_url:
+        return jsonify({"code": "MISSING_INPUT_URL", "message": "inputImageUrl is required"}), 400
+
+    settings = payload.get("settings") or {}
+    try:
+        mode = parse_mode(settings)
+        strength = parse_strength(settings)
+        req_format = str(settings.get("outputFormat", "")).upper().strip()
+        if req_format and req_format not in SUPPORTED_OUTPUT_FORMATS:
+            raise ColorEnhanceError(
+                "UNSUPPORTED_OUTPUT_FORMAT",
+                "outputFormat must be PNG, JPEG, or WebP.",
+                status_code=400,
+            )
+
+        input_img, source_fmt = fetch_input_image(input_url)
+        result = color_enhancer.enhance_image(input_img, mode=mode, strength=strength)
+        out_img = result["image"]
+
+        desired_fmt = req_format or (source_fmt if source_fmt in ("PNG", "JPEG", "WEBP") else "PNG")
+        if result["hasAlpha"] and desired_fmt == "JPEG":
+            desired_fmt = "PNG"
+
+        output_b64, final_fmt = encode_pil_to_base64(
+            out_img,
+            desired_fmt,
+            icc_profile=result.get("iccProfile"),
+        )
+
+        log_structured(
+            logging.INFO,
+            "color_enhance_completed",
+            jobId=job_id,
+            mode=mode,
+            inputSize=result["originalDimensions"],
+            outputSize=result["enhancedDimensions"],
+            format=final_fmt,
+            hasAlpha=result["hasAlpha"],
+            isGrayscale=result["isGrayscale"],
+            isWellBalanced=result["analysis"]["isWellBalanced"],
+            correctionApplied=result["analysis"]["correctionApplied"],
+            durationMs=result["processingDurationMs"],
+        )
+
+        return jsonify(
+            {
+                "jobId": job_id,
+                "toolName": payload.get("toolName") or "color_enhancement",
+                "modelId": payload.get("modelId") or "repixel-color-enhance-v1",
+                "enhancementMode": mode,
+                "format": final_fmt,
+                "hasAlpha": result["hasAlpha"],
+                "isGrayscale": result["isGrayscale"],
+                "originalDimensions": result["originalDimensions"],
+                "enhancedDimensions": result["enhancedDimensions"],
+                "width": result["enhancedDimensions"]["width"],
+                "height": result["enhancedDimensions"]["height"],
+                "analysis": result["analysis"],
+                "processingDurationMs": result["processingDurationMs"],
+                "outputBase64": output_b64,
+            }
+        )
+    except (ColorEnhanceError, UpscalerError) as exc:
+        log_structured(
+            logging.WARNING,
+            "color_enhance_rejected_or_failed",
+            jobId=job_id,
+            code=exc.code,
+            statusCode=exc.status_code,
+            retryable=exc.retryable,
+            message=exc.message,
+        )
+        return (
+            jsonify(
+                {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": exc.retryable,
+                }
+            ),
+            exc.status_code,
+        )
+    except Exception as exc:
+        safe_msg = sanitize_error_message(str(exc))
+        log_structured(
+            logging.ERROR,
+            "color_enhance_unexpected_error",
+            jobId=job_id,
+            errorType=type(exc).__name__,
+            message=safe_msg,
+        )
+        return (
+            jsonify(
+                {
+                    "code": "AI_PROCESSING_FAILED",
+                    "message": "Color enhancement failed due to an internal processing error.",
+                    "retryable": False,
+                }
+            ),
+            500,
+        )
+
+
+@app.post("/api/ai/upscale")
+def handle_upscale():
+    raw_body = request.get_data()
+    timestamp = request.headers.get("X-AI-Timestamp", "")
+    signature = request.headers.get("X-AI-Signature", "")
+
+    valid, reason = verify_hmac_signature(raw_body, timestamp, signature)
+    if not valid:
+        return jsonify({"code": "UNAUTHORIZED_AI_REQUEST", "message": reason}), 401
+
+    payload = request.get_json(silent=True) or {}
+    job_id = payload.get("jobId")
+    input_url = payload.get("inputImageUrl")
+    if not input_url:
+        return jsonify({"code": "MISSING_INPUT_URL", "message": "inputImageUrl is required"}), 400
+
+    settings = payload.get("settings") or {}
+    try:
+        scale = parse_upscale_factor(settings)
+        req_format = str(settings.get("outputFormat", "")).upper().strip()
+        if req_format and req_format not in SUPPORTED_OUTPUT_FORMATS:
+            raise UpscalerError(
+                "UNSUPPORTED_OUTPUT_FORMAT",
+                "outputFormat must be PNG, JPEG, or WebP.",
+                status_code=400,
+            )
+
+        input_img, source_fmt = fetch_input_image(input_url)
+        result = upscaler_manager.upscale_image(input_img, scale=scale)
+        out_img = result["image"]
+
+        desired_fmt = req_format or (source_fmt if source_fmt in ("PNG", "JPEG", "WEBP") else "PNG")
+        if result["hasAlpha"] and desired_fmt == "JPEG":
+            desired_fmt = "PNG"
+
+        output_b64, final_fmt = encode_pil_to_base64(
+            out_img,
+            desired_fmt,
+            icc_profile=result.get("iccProfile"),
+        )
+
+        log_structured(
+            logging.INFO,
+            "upscale_completed",
+            jobId=job_id,
+            scale=scale,
+            model=result["modelName"],
+            device=result["device"],
+            half=result["half"],
+            tileSize=result["tileSize"],
+            inputSize=result["originalDimensions"],
+            outputSize=result["enhancedDimensions"],
+            format=final_fmt,
+            hasAlpha=result["hasAlpha"],
+            isGrayscale=result["isGrayscale"],
+            durationMs=result["processingDurationMs"],
+        )
+
+        return jsonify(
+            {
+                "jobId": job_id,
+                "toolName": payload.get("toolName") or "image_upscaling",
+                "modelId": payload.get("modelId") or f"repixel-upscale-{scale}x",
+                "modelName": result["modelName"],
+                "upscaleFactor": scale,
+                "device": result["device"],
+                "tileSize": result["tileSize"],
+                "format": final_fmt,
+                "originalDimensions": result["originalDimensions"],
+                "enhancedDimensions": result["enhancedDimensions"],
+                "width": result["enhancedDimensions"]["width"],
+                "height": result["enhancedDimensions"]["height"],
+                "processingDurationMs": result["processingDurationMs"],
+                "outputBase64": output_b64,
+            }
+        )
+    except UpscalerError as exc:
+        log_structured(
+            logging.WARNING,
+            "upscale_rejected_or_failed",
+            jobId=job_id,
+            code=exc.code,
+            statusCode=exc.status_code,
+            retryable=exc.retryable,
+            message=exc.message,
+        )
+        return (
+            jsonify(
+                {
+                    "code": exc.code,
+                    "message": exc.message,
+                    "retryable": exc.retryable,
+                }
+            ),
+            exc.status_code,
+        )
+    except Exception as exc:
+        safe_msg = sanitize_error_message(str(exc))
+        log_structured(
+            logging.ERROR,
+            "upscale_unexpected_error",
+            jobId=job_id,
+            errorType=type(exc).__name__,
+            message=safe_msg,
+        )
+        return (
+            jsonify(
+                {
+                    "code": "AI_PROCESSING_FAILED",
+                    "message": "Image upscaling failed due to an internal processing error.",
+                    "retryable": False,
+                }
+            ),
+            500,
+        )
+
+
 @app.post("/api/ai/<tool_endpoint>")
 def handle_ai_tool(tool_endpoint: str):
-    if not re.fullmatch(r"[a-z0-9-]+", tool_endpoint):
-        return jsonify({"code": "UNSUPPORTED_TOOL", "message": f"Invalid AI endpoint: {tool_endpoint}"}), 404
+    if not re.fullmatch(r"[a-z0-9-]+", tool_endpoint) or tool_endpoint not in LEGACY_TOOL_HANDLERS:
+        return (
+            jsonify(
+                {
+                    "code": "UNSUPPORTED_TOOL",
+                    "message": f"Unsupported or removed AI endpoint: {tool_endpoint}",
+                }
+            ),
+            404,
+        )
 
     raw_body = request.get_data()
     timestamp = request.headers.get("X-AI-Timestamp", "")
@@ -563,24 +623,43 @@ def handle_ai_tool(tool_endpoint: str):
         return jsonify({"code": "MISSING_INPUT_URL", "message": "inputImageUrl is required"}), 400
 
     settings = payload.get("settings") or {}
-    handler, default_fmt = resolve_dynamic_tool_handler(tool_endpoint, str(payload.get("toolName") or ""))
+    handler, default_fmt = LEGACY_TOOL_HANDLERS[tool_endpoint]
     output_format = str(settings.get("outputFormat", default_fmt)).upper()
 
+    t0 = time.perf_counter()
     try:
-        input_img = fetch_input_image(input_url)
+        input_img, _ = fetch_input_image(input_url)
+        orig_w, orig_h = ImageOps.exif_transpose(input_img).size
         processed_img = handler(input_img, settings)
-        output_b64 = encode_pil_to_base64(processed_img, output_format)
+        output_b64, final_fmt = encode_pil_to_base64(processed_img, output_format)
+        duration_ms = round((time.perf_counter() - t0) * 1000, 1)
+    except UpscalerError as exc:
+        return jsonify({"code": exc.code, "message": exc.message, "retryable": exc.retryable}), exc.status_code
     except Exception as exc:
-        return jsonify({"code": "AI_PROCESSING_FAILED", "message": str(exc)}), 500
+        safe_msg = sanitize_error_message(str(exc))
+        log_structured(logging.ERROR, "tool_processing_failed", tool=tool_endpoint, message=safe_msg)
+        return (
+            jsonify(
+                {
+                    "code": "AI_PROCESSING_FAILED",
+                    "message": "AI processing failed due to an internal error.",
+                    "retryable": False,
+                }
+            ),
+            500,
+        )
 
     return jsonify(
         {
             "jobId": payload.get("jobId"),
             "toolName": payload.get("toolName"),
             "modelId": payload.get("modelId"),
-            "format": output_format.lower(),
+            "format": final_fmt,
+            "originalDimensions": {"width": orig_w, "height": orig_h},
+            "enhancedDimensions": {"width": processed_img.width, "height": processed_img.height},
             "width": processed_img.width,
             "height": processed_img.height,
+            "processingDurationMs": duration_ms,
             "outputBase64": output_b64,
         }
     )
