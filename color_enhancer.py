@@ -47,9 +47,23 @@ class ColorEnhanceConfig:
     @classmethod
     def from_env(cls) -> "ColorEnhanceConfig":
         return cls(
-            max_input_dim=max(64, int(os.environ.get("REPIXEL_COLOR_MAX_INPUT_DIM", "6000"))),
-            analysis_max_dim=max(128, int(os.environ.get("REPIXEL_COLOR_ANALYSIS_MAX_DIM", "1024"))),
-            timeout_sec=max(5, int(os.environ.get("REPIXEL_COLOR_TIMEOUT_SEC", "60"))),
+            max_input_dim=max(
+                64,
+                int(
+                    os.environ.get("REPIXEL_COLOR_MAX_INPUT_DIM")
+                    or os.environ.get("MAX_INPUT_DIM")
+                    or "2048"
+                ),
+            ),
+            analysis_max_dim=max(128, int(os.environ.get("REPIXEL_COLOR_ANALYSIS_MAX_DIM", "768"))),
+            timeout_sec=max(
+                5,
+                int(
+                    os.environ.get("REPIXEL_COLOR_TIMEOUT_SEC")
+                    or os.environ.get("AI_REQUEST_TIMEOUT")
+                    or "120"
+                ),
+            ),
         )
 
 
@@ -511,15 +525,21 @@ class ColorEnhancer:
                 "correctionApplied": plan["correctionApplied"],
             },
             "plan": plan,
+            "engine": "adaptive_lab_hsv_opencv",
+            "processingMethod": "Adaptive Color Enhancement (OpenCV)",
+            "isAIEnhanced": False,
             "processingDurationMs": duration_ms,
         }
 
     def health_status(self) -> dict[str, Any]:
         return {
+            "ready": True,
             "modes": list(VALID_MODES),
             "maxInputDim": self.config.max_input_dim,
             "analysisMaxDim": self.config.analysis_max_dim,
             "timeoutSec": self.config.timeout_sec,
-            "engine": "adaptive-lab-hsv-opencv",
+            "engine": "adaptive_lab_hsv_opencv",
+            "processingMethod": "Adaptive Color Enhancement (OpenCV)",
+            "isAIEnhanced": False,
             "requiresExternalWeights": False,
         }

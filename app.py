@@ -1,4 +1,20 @@
+"""
+RePixel Lightweight CPU-Only Python Image Processing Service (v3.0.0-lowram).
+
+Retained tools (3 only):
+  1. POST /api/ai/upscale       -> Tiled Lanczos4 + Iterative Back-Projection (explicitly non-AI)
+  2. POST /api/ai/color-enhance -> Adaptive OpenCV LAB/HSV/YCrCb color enhancement
+  3. POST /api/ai/restore-photo -> Lightweight OpenCV conservative photo restoration
+
+Zero PyTorch / TorchVision / CUDA / Triton dependencies.
+All endpoints enforce HMAC-SHA256 authentication and share a global
+single-inference admission controller sized for 512 MB RAM CPU containers.
+"""
+
+from __future__ import annotations
+
 import base64
+import gc
 import hashlib
 import hmac
 import io
@@ -12,13 +28,18 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-import cv2
-import numpy as np
 from flask import Flask, jsonify, request
-from PIL import Image, ImageOps
+from PIL import Image
 
-from upscaler import RealESRGANManager, UpscalerError, cleanup_stale_temp_files
 from color_enhancer import ColorEnhanceError, ColorEnhancer, parse_mode, parse_strength
+from photo_restorer import LightweightPhotoRestorer, PhotoRestoreError
+from upscaler import (
+    LightweightUpscalerManager,
+    UpscalerError,
+    cleanup_stale_temp_files,
+    get_process_rss_mb,
+    get_system_resources,
+)
 
 
 def load_env_file(path: Path, ignore_keys: set[str] | None = None) -> None:
@@ -40,6 +61,7 @@ def load_env_file(path: Path, ignore_keys: set[str] | None = None) -> None:
 
 BASE_DIR = Path(__file__).resolve().parent
 load_env_file(BASE_DIR / ".env")
+# Load shared secret locally from repixel-server/.env without hijacking Node's PORT.
 load_env_file(BASE_DIR.parent / "repixel-server" / ".env", ignore_keys={"PORT"})
 
 logging.basicConfig(
@@ -48,29 +70,42 @@ logging.basicConfig(
 )
 logger = logging.getLogger("repixel.ai_service")
 
+SERVICE_VERSION = "3.0.0-lowram"
 AI_SERVICE_SECRET = os.environ.get("AI_SERVICE_SECRET", "").strip()
 PORT = int(os.environ.get("AI_SERVICE_PORT") or os.environ.get("PORT") or "8000")
 MAX_TIMESTAMP_SKEW_SECONDS = 300
-MAX_DOWNLOAD_BYTES = int(os.environ.get("REPIXEL_MAX_INPUT_BYTES", str(30 * 1024 * 1024)))
-MAX_CONCURRENT_UPSCALE_WAITERS = max(1, int(os.environ.get("REPIXEL_MAX_WAITING_REQUESTS", "2")))
-UPSCALE_QUEUE_WAIT_SEC = max(5, int(os.environ.get("REPIXEL_QUEUE_WAIT_SEC", "90")))
-SUPPORTED_OUTPUT_FORMATS = {"PNG", "JPEG", "JPG", "WEBP"}
 
-_upscale_admission_sem = threading.BoundedSemaphore(MAX_CONCURRENT_UPSCALE_WAITERS)
-_upscale_state_lock = threading.Lock()
-_active_upscale_requests = 0
+# Strict low-RAM defaults (override via env after benchmarking)
+MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "5"))
+MAX_DOWNLOAD_BYTES = int(
+    os.environ.get("REPIXEL_MAX_INPUT_BYTES", str(int(max(1.0, MAX_UPLOAD_MB) * 1024 * 1024)))
+)
+MAX_CONCURRENT_INFERENCES = max(1, int(os.environ.get("MAX_CONCURRENT_INFERENCES", "1")))
+MAX_WAITING_REQUESTS = max(
+    0,
+    int(
+        os.environ.get("MAX_WAITING_REQUESTS")
+        or os.environ.get("REPIXEL_MAX_WAITING_REQUESTS")
+        or "2"
+    ),
+)
+QUEUE_WAIT_SEC = max(5, int(os.environ.get("REPIXEL_QUEUE_WAIT_SEC", "60")))
+SUPPORTED_OUTPUT_FORMATS = {"PNG", "JPEG", "JPG", "WEBP"}
+ACTIVE_TOOL_ENDPOINTS = ("upscale", "color-enhance", "restore-photo")
+
+# Global admission control: at most MAX_CONCURRENT_INFERENCES active + MAX_WAITING_REQUESTS waiting
+_max_in_flight = MAX_CONCURRENT_INFERENCES + MAX_WAITING_REQUESTS
+_admission_lock = threading.Lock()
+_in_flight_requests = 0
+_active_requests = 0
+_infer_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_INFERENCES)
 
 app = Flask(__name__)
 
-# Single process-wide Real-ESRGAN manager (weights loaded once & reused across requests)
-upscaler_manager = RealESRGANManager()
+# Lightweight pure-OpenCV/Pillow managers (zero model weights loaded at startup)
+upscaler_manager = LightweightUpscalerManager()
 color_enhancer = ColorEnhancer()
-if os.environ.get("REPIXEL_PRELOAD_MODELS", "false").lower() == "true":
-    for _scale in (2, 4):
-        try:
-            upscaler_manager.get_model(_scale)
-        except UpscalerError as _exc:
-            logger.warning("Preload skipped for %sx model: %s", _scale, _exc.message)
+photo_restorer = LightweightPhotoRestorer()
 
 
 def log_structured(level: int, event: str, **fields) -> None:
@@ -82,7 +117,7 @@ def sanitize_error_message(message: str) -> str:
     """Strip local filesystem paths so internals never leak to callers."""
     cleaned = re.sub(r"[A-Za-z]:\\[^\s'\"]+", "[path]", str(message or ""))
     cleaned = re.sub(r"/(?:home|usr|var|tmp|opt|root|Users)/[^\s'\"]+", "[path]", cleaned)
-    return cleaned.strip() or "Internal AI processing error"
+    return cleaned.strip() or "Internal image processing error"
 
 
 def verify_hmac_signature(raw_body: bytes, timestamp: str, signature: str) -> tuple[bool, str]:
@@ -109,9 +144,31 @@ def verify_hmac_signature(raw_body: bytes, timestamp: str, signature: str) -> tu
     return True, "ok"
 
 
-def fetch_input_image(image_url: str) -> tuple[Image.Image, str]:
-    img, source_fmt, _ = fetch_input_image_with_timings(image_url)
-    return img, source_fmt
+def _acquire_inference_slot(timeout_sec: int = QUEUE_WAIT_SEC) -> bool:
+    """Admits up to MAX_WAITING_REQUESTS queued behind MAX_CONCURRENT_INFERENCES active."""
+    global _in_flight_requests, _active_requests
+    with _admission_lock:
+        if _in_flight_requests >= _max_in_flight:
+            return False
+        _in_flight_requests += 1
+
+    acquired = _infer_semaphore.acquire(timeout=timeout_sec)
+    if not acquired:
+        with _admission_lock:
+            _in_flight_requests = max(0, _in_flight_requests - 1)
+        return False
+
+    with _admission_lock:
+        _active_requests += 1
+    return True
+
+
+def _release_inference_slot() -> None:
+    global _in_flight_requests, _active_requests
+    with _admission_lock:
+        _active_requests = max(0, _active_requests - 1)
+        _in_flight_requests = max(0, _in_flight_requests - 1)
+    _infer_semaphore.release()
 
 
 def fetch_input_image_with_timings(image_url: str) -> tuple[Image.Image, str, dict[str, float]]:
@@ -126,7 +183,7 @@ def fetch_input_image_with_timings(image_url: str) -> tuple[Image.Image, str, di
     t_dl = time.perf_counter()
     req = urllib.request.Request(
         image_url,
-        headers={"User-Agent": "RePixel-AI-Service/2.2"},
+        headers={"User-Agent": f"RePixel-AI-Service/{SERVICE_VERSION}"},
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = resp.read(MAX_DOWNLOAD_BYTES + 1)
@@ -135,7 +192,7 @@ def fetch_input_image_with_timings(image_url: str) -> tuple[Image.Image, str, di
     if len(data) > MAX_DOWNLOAD_BYTES:
         raise UpscalerError(
             "INPUT_FILE_TOO_LARGE",
-            "Input image exceeds maximum allowed file size.",
+            f"Input image exceeds maximum allowed file size ({MAX_UPLOAD_MB:g} MB).",
             status_code=400,
         )
     if not data:
@@ -145,21 +202,12 @@ def fetch_input_image_with_timings(image_url: str) -> tuple[Image.Image, str, di
     img = Image.open(io.BytesIO(data))
     img.load()
     decode_ms = round((time.perf_counter() - t_dec) * 1000, 1)
+    del data
 
     source_format = (img.format or "PNG").upper()
     if source_format == "JPG":
         source_format = "JPEG"
     return img, source_format, {"downloadMs": download_ms, "decodeMs": decode_ms}
-
-
-def pil_to_cv2_bgr(img: Image.Image) -> np.ndarray:
-    rgb = np.array(img.convert("RGB"))
-    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-
-
-def cv2_bgr_to_pil(bgr: np.ndarray) -> Image.Image:
-    rgb = cv2.cvtColor(np.clip(bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2RGB)
-    return Image.fromarray(rgb)
 
 
 def encode_pil_to_base64(
@@ -179,9 +227,8 @@ def encode_pil_to_base64(
 
     save_kwargs: dict = {}
     if fmt == "JPEG":
-        if img.mode != "RGB" and img.mode != "L":
+        if img.mode not in ("RGB", "L"):
             img = img.convert("RGB")
-        # 4:4:4 chroma subsampling prevents color bleeding along fine text & sharp edges
         save_kwargs = {"quality": 95, "subsampling": 0}
     elif fmt == "WEBP":
         if img.mode in ("RGBA", "LA"):
@@ -189,7 +236,6 @@ def encode_pil_to_base64(
         else:
             save_kwargs = {"quality": 95, "method": 3}
     else:
-        # Avoid slow PIL optimize=True brute-force zlib sweep on large upscaled PNGs
         save_kwargs = {"compress_level": 3}
 
     if icc_profile and fmt in ("PNG", "JPEG", "WEBP"):
@@ -197,9 +243,10 @@ def encode_pil_to_base64(
 
     buf = io.BytesIO()
     img.save(buf, format=fmt, **save_kwargs)
-
-    # Guard against cloud storage free-tier 10MB limit for very large opaque PNGs/JPEGs
     raw_bytes = buf.getvalue()
+    buf.close()
+
+    # Guard against Cloudinary free-tier 10 MB upload cap
     if len(raw_bytes) > 8.5 * 1024 * 1024 and fmt == "JPEG":
         fallback_buf = io.BytesIO()
         jpg_kwargs: dict = {"quality": 92, "optimize": True}
@@ -207,6 +254,7 @@ def encode_pil_to_base64(
             jpg_kwargs["icc_profile"] = icc_profile
         img.save(fallback_buf, format="JPEG", **jpg_kwargs)
         raw_bytes = fallback_buf.getvalue()
+        fallback_buf.close()
     elif len(raw_bytes) > 9 * 1024 * 1024 and fmt == "PNG" and img.mode not in ("RGBA", "LA", "PA"):
         fmt = "JPEG"
         fallback_buf = io.BytesIO()
@@ -216,149 +264,11 @@ def encode_pil_to_base64(
             jpg_kwargs["icc_profile"] = icc_profile
         jpg_img.save(fallback_buf, format="JPEG", **jpg_kwargs)
         raw_bytes = fallback_buf.getvalue()
+        fallback_buf.close()
 
-    return base64.b64encode(raw_bytes).decode("ascii"), fmt.lower()
-
-
-def suppress_compression_artifacts(bgr: np.ndarray, denoise_strength: float) -> np.ndarray:
-    if denoise_strength <= 0.02:
-        return bgr
-
-    ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
-    y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
-    chroma_d = 5 if denoise_strength < 0.5 else 7
-    chroma_sigma = 12 + denoise_strength * 28
-    cr_ch = cv2.bilateralFilter(cr_ch, chroma_d, chroma_sigma, chroma_sigma)
-    cb_ch = cv2.bilateralFilter(cb_ch, chroma_d, chroma_sigma, chroma_sigma)
-    cleaned = cv2.cvtColor(cv2.merge((y_ch, cr_ch, cb_ch)), cv2.COLOR_YCrCb2BGR)
-
-    h_luma = 1.5 + denoise_strength * 5.5
-    h_color = 2.0 + denoise_strength * 6.0
-    if max(bgr.shape[:2]) <= 1800:
-        denoised = cv2.fastNlMeansDenoisingColored(cleaned, None, h_luma, h_color, 7, 17)
-        blend = min(0.85, 0.35 + denoise_strength * 0.55)
-        return cv2.addWeighted(denoised, blend, cleaned, 1.0 - blend, 0)
-
-    sigma_s = 12 + denoise_strength * 22
-    sigma_r = 0.08 + denoise_strength * 0.14
-    epf = cv2.edgePreservingFilter(cleaned, flags=1, sigma_s=sigma_s, sigma_r=sigma_r)
-    blend = min(0.8, 0.3 + denoise_strength * 0.5)
-    return cv2.addWeighted(epf, blend, cleaned, 1.0 - blend, 0)
-
-
-def super_resolve_ibp(
-    bgr: np.ndarray,
-    target_w: int,
-    target_h: int,
-    iterations: int = 4,
-    gain: float = 0.45,
-) -> np.ndarray:
-    h, w = bgr.shape[:2]
-    if target_w <= w and target_h <= h:
-        return bgr
-
-    lr = bgr.astype(np.float32)
-    hr = cv2.resize(lr, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
-
-    for _ in range(iterations):
-        simulated_lr = cv2.resize(hr, (w, h), interpolation=cv2.INTER_AREA)
-        residual_lr = lr - simulated_lr
-        residual_hr = cv2.resize(residual_lr, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
-        hr = np.clip(hr + gain * residual_hr, 0.0, 255.0)
-
-    hr_u8 = hr.astype(np.uint8)
-    edge_smooth = cv2.bilateralFilter(hr_u8, d=5, sigmaColor=14, sigmaSpace=14)
-    return cv2.addWeighted(hr_u8, 0.72, edge_smooth, 0.28, 0)
-
-
-def anti_ringing_sharpen(
-    bgr: np.ndarray,
-    amount: float = 0.55,
-    radius: float = 1.2,
-    edge_threshold: float = 4.0,
-) -> np.ndarray:
-    if amount <= 0.01:
-        return bgr
-
-    img_f = bgr.astype(np.float32)
-    blurred = cv2.GaussianBlur(img_f, (0, 0), sigmaX=radius, sigmaY=radius)
-    detail = img_f - blurred
-
-    magnitude = np.abs(detail)
-    mask = np.clip((magnitude - edge_threshold) / max(1.0, edge_threshold * 2.0), 0.0, 1.0)
-    sharpened = img_f + detail * (amount * mask)
-
-    kernel = np.ones((3, 3), np.uint8)
-    local_min = cv2.erode(bgr, kernel).astype(np.float32) - 4.0
-    local_max = cv2.dilate(bgr, kernel).astype(np.float32) + 4.0
-    clamped = np.clip(sharpened, np.maximum(0.0, local_min), np.minimum(255.0, local_max))
-    return clamped.astype(np.uint8)
-
-
-def apply_hdr_color_balance(bgr: np.ndarray, strength: float = 0.6) -> np.ndarray:
-    img_f = bgr.astype(np.float32)
-
-    means = np.mean(img_f, axis=(0, 1))
-    gray_mean = float(np.mean(means))
-    gains = np.clip(gray_mean / np.maximum(means, 1.0), 0.88, 1.12)
-    wb = np.clip(img_f * gains, 0.0, 255.0)
-    balanced = cv2.addWeighted(wb.astype(np.uint8), 0.4 * strength, bgr, 1.0 - 0.4 * strength, 0)
-
-    lab = cv2.cvtColor(balanced, cv2.COLOR_BGR2LAB)
-    l_ch, a_ch, b_ch = cv2.split(lab)
-    l_f = l_ch.astype(np.float32) / 255.0
-
-    shadow_lift = l_f + (0.10 * strength) * ((1.0 - l_f) ** 2.2) * l_f * 3.0
-    l_lifted = np.clip(shadow_lift * 255.0, 0.0, 255.0).astype(np.uint8)
-
-    clahe = cv2.createCLAHE(clipLimit=1.2 + 0.35 * strength, tileGridSize=(8, 8))
-    l_clahe = clahe.apply(l_lifted)
-    l_final = cv2.addWeighted(l_clahe, 0.28 * strength, l_lifted, 1.0 - 0.28 * strength, 0)
-
-    merged = cv2.cvtColor(cv2.merge((l_final, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
-
-    hsv = cv2.cvtColor(merged, cv2.COLOR_BGR2HSV).astype(np.float32)
-    sat = hsv[:, :, 1] / 255.0
-    vibrance_gain = 1.0 + (0.16 * strength) * (1.0 - sat)
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * vibrance_gain, 0.0, 255.0)
-    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-
-
-def process_restore_photo(img: Image.Image, settings: dict) -> Image.Image:
-    img = ImageOps.exif_transpose(img)
-    bgr = pil_to_cv2_bgr(img)
-    h, w = bgr.shape[:2]
-
-    if settings.get("scratchRemoval", True):
-        median = cv2.medianBlur(bgr, 3)
-        diff = np.max(np.abs(bgr.astype(np.int16) - median.astype(np.int16)), axis=2)
-        scratch_mask = (diff > 26).astype(np.uint8)
-        scratch_mask = cv2.dilate(scratch_mask, np.ones((2, 2), np.uint8))
-        repaired = bgr.copy()
-        repaired[scratch_mask > 0] = median[scratch_mask > 0]
-        bgr = suppress_compression_artifacts(repaired, denoise_strength=0.45)
-    else:
-        bgr = suppress_compression_artifacts(bgr, denoise_strength=0.25)
-
-    if max(w, h) < 1600:
-        bgr = super_resolve_ibp(
-            bgr,
-            min(3200, int(w * 2)),
-            min(3200, int(h * 2)),
-            iterations=4,
-            gain=0.4,
-        )
-
-    restored = apply_hdr_color_balance(bgr, strength=0.6)
-    final_bgr = anti_ringing_sharpen(restored, amount=0.5, radius=1.2, edge_threshold=4.0)
-    return cv2_bgr_to_pil(final_bgr)
-
-
-LEGACY_TOOL_HANDLERS = {
-    "restore-photo": (process_restore_photo, "PNG"),
-}
-
-ACTIVE_TOOL_ENDPOINTS = ("upscale", "color-enhance", "restore-photo")
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    del raw_bytes
+    return b64, fmt.lower()
 
 
 def parse_upscale_factor(settings: dict) -> int:
@@ -372,6 +282,17 @@ def parse_upscale_factor(settings: dict) -> int:
     return val
 
 
+def _authorize_request() -> tuple[bool, dict, str | None, int]:
+    raw_body = request.get_data()
+    timestamp = request.headers.get("X-AI-Timestamp", "")
+    signature = request.headers.get("X-AI-Signature", "")
+    valid, reason = verify_hmac_signature(raw_body, timestamp, signature)
+    if not valid:
+        return False, {}, reason, 401
+    payload = request.get_json(silent=True) or {}
+    return True, payload, None, 200
+
+
 @app.get("/health")
 def health():
     cleanup_stale_temp_files(
@@ -379,164 +300,81 @@ def health():
         upscaler_manager.config.temp_max_age_sec,
     )
     upscaler_health = upscaler_manager.health_status()
-    with _upscale_state_lock:
-        active_reqs = _active_upscale_requests
+    color_health = color_enhancer.health_status()
+    restore_health = photo_restorer.health_status()
+    resources = get_system_resources()
+
+    all_ready = bool(
+        upscaler_health.get("ready")
+        and color_health.get("ready")
+        and restore_health.get("ready")
+    )
+
+    with _admission_lock:
+        active_reqs = _active_requests
+        in_flight = _in_flight_requests
+
     return jsonify(
         {
-            "status": "ok" if upscaler_health.get("ready", True) else "degraded",
+            "status": "ok" if all_ready else "degraded",
             "service": "repixel-ai-service",
-            "version": "2.2.0",
+            "version": SERVICE_VERSION,
+            "runtime": "cpu-only",
+            "cudaAvailable": False,
+            "device": "cpu",
             "secretConfigured": bool(AI_SERVICE_SECRET),
+            "ready": all_ready,
+            "totalRamMb": resources["totalRamMb"],
+            "availableRamMb": resources["availableRamMb"],
+            "processRssMb": resources["processRssMb"],
+            "memoryWarning": upscaler_health.get("memoryWarning"),
+            "loadedModels": [],
             "tools": list(ACTIVE_TOOL_ENDPOINTS),
             "endpoints": [f"/api/ai/{key}" for key in ACTIVE_TOOL_ENDPOINTS],
-            "supportsDynamicEndpoints": False,
-            "upscaler": upscaler_health,
-            "concurrency": {
-                "activeUpscaleRequests": active_reqs,
-                "maxWaitingRequests": MAX_CONCURRENT_UPSCALE_WAITERS,
-                "queueWaitSec": UPSCALE_QUEUE_WAIT_SEC,
+            "toolStatus": {
+                "upscale": upscaler_health,
+                "color-enhance": color_health,
+                "restore-photo": restore_health,
             },
-            "colorEnhancer": color_enhancer.health_status(),
+            "supportsDynamicEndpoints": False,
+            "limits": {
+                "maxUploadMb": MAX_UPLOAD_MB,
+                "maxInputDim": upscaler_manager.config.max_input_dim,
+                "maxOutputDim": upscaler_manager.config.max_output_dim,
+                "timeoutSec": upscaler_manager.config.timeout_sec,
+            },
+            "concurrency": {
+                "activeRequests": active_reqs,
+                "inFlightRequests": in_flight,
+                "maxConcurrentInferences": MAX_CONCURRENT_INFERENCES,
+                "maxWaitingRequests": MAX_WAITING_REQUESTS,
+                "queueWaitSec": QUEUE_WAIT_SEC,
+            },
+            # Backward-compatible nested sections
+            "upscaler": upscaler_health,
+            "colorEnhancer": color_health,
+            "photoRestorer": restore_health,
         }
     )
 
 
-@app.post("/api/ai/color-enhance")
-def handle_color_enhance():
-    raw_body = request.get_data()
-    timestamp = request.headers.get("X-AI-Timestamp", "")
-    signature = request.headers.get("X-AI-Signature", "")
-
-    valid, reason = verify_hmac_signature(raw_body, timestamp, signature)
-    if not valid:
-        return jsonify({"code": "UNAUTHORIZED_AI_REQUEST", "message": reason}), 401
-
-    payload = request.get_json(silent=True) or {}
-    job_id = payload.get("jobId")
-    input_url = payload.get("inputImageUrl")
-    if not input_url:
-        return jsonify({"code": "MISSING_INPUT_URL", "message": "inputImageUrl is required"}), 400
-
-    settings = payload.get("settings") or {}
-    try:
-        mode = parse_mode(settings)
-        strength = parse_strength(settings)
-        req_format = str(settings.get("outputFormat", "")).upper().strip()
-        if req_format and req_format not in SUPPORTED_OUTPUT_FORMATS:
-            raise ColorEnhanceError(
-                "UNSUPPORTED_OUTPUT_FORMAT",
-                "outputFormat must be PNG, JPEG, or WebP.",
-                status_code=400,
-            )
-
-        input_img, source_fmt = fetch_input_image(input_url)
-        result = color_enhancer.enhance_image(input_img, mode=mode, strength=strength)
-        out_img = result["image"]
-
-        desired_fmt = req_format or (source_fmt if source_fmt in ("PNG", "JPEG", "WEBP") else "PNG")
-        if result["hasAlpha"] and desired_fmt == "JPEG":
-            desired_fmt = "PNG"
-
-        output_b64, final_fmt = encode_pil_to_base64(
-            out_img,
-            desired_fmt,
-            icc_profile=result.get("iccProfile"),
-        )
-
-        log_structured(
-            logging.INFO,
-            "color_enhance_completed",
-            jobId=job_id,
-            mode=mode,
-            inputSize=result["originalDimensions"],
-            outputSize=result["enhancedDimensions"],
-            format=final_fmt,
-            hasAlpha=result["hasAlpha"],
-            isGrayscale=result["isGrayscale"],
-            isWellBalanced=result["analysis"]["isWellBalanced"],
-            correctionApplied=result["analysis"]["correctionApplied"],
-            durationMs=result["processingDurationMs"],
-        )
-
-        return jsonify(
-            {
-                "jobId": job_id,
-                "toolName": payload.get("toolName") or "color_enhancement",
-                "modelId": payload.get("modelId") or "repixel-color-enhance-v1",
-                "enhancementMode": mode,
-                "format": final_fmt,
-                "hasAlpha": result["hasAlpha"],
-                "isGrayscale": result["isGrayscale"],
-                "originalDimensions": result["originalDimensions"],
-                "enhancedDimensions": result["enhancedDimensions"],
-                "width": result["enhancedDimensions"]["width"],
-                "height": result["enhancedDimensions"]["height"],
-                "analysis": result["analysis"],
-                "processingDurationMs": result["processingDurationMs"],
-                "outputBase64": output_b64,
-            }
-        )
-    except (ColorEnhanceError, UpscalerError) as exc:
-        log_structured(
-            logging.WARNING,
-            "color_enhance_rejected_or_failed",
-            jobId=job_id,
-            code=exc.code,
-            statusCode=exc.status_code,
-            retryable=exc.retryable,
-            message=exc.message,
-        )
-        return (
-            jsonify(
-                {
-                    "code": exc.code,
-                    "message": exc.message,
-                    "retryable": exc.retryable,
-                }
-            ),
-            exc.status_code,
-        )
-    except Exception as exc:
-        safe_msg = sanitize_error_message(str(exc))
-        log_structured(
-            logging.ERROR,
-            "color_enhance_unexpected_error",
-            jobId=job_id,
-            errorType=type(exc).__name__,
-            message=safe_msg,
-        )
-        return (
-            jsonify(
-                {
-                    "code": "AI_PROCESSING_FAILED",
-                    "message": "Color enhancement failed due to an internal processing error.",
-                    "retryable": False,
-                }
-            ),
-            500,
-        )
-
-
 @app.post("/api/ai/upscale")
 def handle_upscale():
-    raw_body = request.get_data()
-    timestamp = request.headers.get("X-AI-Timestamp", "")
-    signature = request.headers.get("X-AI-Signature", "")
+    ok, payload, reason, err_code = _authorize_request()
+    if not ok:
+        return jsonify({"code": "UNAUTHORIZED_AI_REQUEST", "message": reason}), err_code
 
-    valid, reason = verify_hmac_signature(raw_body, timestamp, signature)
-    if not valid:
-        return jsonify({"code": "UNAUTHORIZED_AI_REQUEST", "message": reason}), 401
-
-    payload = request.get_json(silent=True) or {}
+    request_id = request.headers.get("X-Request-Id") or None
     job_id = payload.get("jobId")
     input_url = payload.get("inputImageUrl")
     if not input_url:
         return jsonify({"code": "MISSING_INPUT_URL", "message": "inputImageUrl is required"}), 400
 
-    global _active_upscale_requests
     settings = payload.get("settings") or {}
     acquired = False
     t_req_start = time.perf_counter()
+    rss_before = get_process_rss_mb()
+
     try:
         scale = parse_upscale_factor(settings)
         req_format = str(settings.get("outputFormat", "")).upper().strip()
@@ -547,16 +385,14 @@ def handle_upscale():
                 status_code=400,
             )
 
-        acquired = _upscale_admission_sem.acquire(timeout=UPSCALE_QUEUE_WAIT_SEC)
+        acquired = _acquire_inference_slot()
         if not acquired:
             raise UpscalerError(
                 "AI_WORKER_BUSY",
-                "The upscaling worker is currently busy processing other images. Please retry shortly.",
+                "The image processing queue is currently busy. Please retry shortly.",
                 status_code=503,
                 retryable=True,
             )
-        with _upscale_state_lock:
-            _active_upscale_requests += 1
 
         input_img, source_fmt, io_timings = fetch_input_image_with_timings(input_url)
         result = upscaler_manager.upscale_image(input_img, scale=scale, source_format=source_fmt)
@@ -573,8 +409,11 @@ def handle_upscale():
             desired_fmt,
             icc_profile=result.get("iccProfile"),
         )
+        del out_img
+        gc.collect()
         encode_ms = round((time.perf_counter() - t_enc) * 1000, 1)
         total_ms = round((time.perf_counter() - t_req_start) * 1000, 1)
+        rss_after = get_process_rss_mb()
 
         timings = {
             **io_timings,
@@ -586,31 +425,36 @@ def handle_upscale():
         log_structured(
             logging.INFO,
             "upscale_completed",
+            requestId=request_id,
             jobId=job_id,
+            toolName="image_upscaling",
             scale=scale,
-            model=result["modelName"],
-            device=result["device"],
-            half=result["half"],
-            tileSize=result["tileSize"],
-            tileCount=result.get("tileCount"),
-            deblockApplied=result.get("deblockApplied", False),
+            engine=result["engine"],
+            processingMethod=result["processingMethod"],
+            isAIEnhanced=result["isAIEnhanced"],
             inputSize=result["originalDimensions"],
             outputSize=result["enhancedDimensions"],
+            tileCount=result.get("tileCount"),
             format=final_fmt,
-            hasAlpha=result["hasAlpha"],
-            isGrayscale=result["isGrayscale"],
-            timings=timings,
-            resources=result.get("resources"),
+            rssBeforeMb=rss_before,
+            rssAfterMb=rss_after,
+            durationMs=total_ms,
         )
 
         return jsonify(
             {
                 "jobId": job_id,
                 "toolName": payload.get("toolName") or "image_upscaling",
-                "modelId": payload.get("modelId") or f"repixel-upscale-{scale}x",
+                "modelId": payload.get("modelId") or result["modelName"],
                 "modelName": result["modelName"],
+                "engine": result["engine"],
+                "engineLabel": result["engineLabel"],
+                "processingMethod": result["processingMethod"],
+                "isAIEnhanced": result["isAIEnhanced"],
+                "fallbackReason": result["fallbackReason"],
+                "engineNotice": result["fallbackReason"],
                 "upscaleFactor": scale,
-                "device": result["device"],
+                "device": "cpu",
                 "tileSize": result["tileSize"],
                 "tileCount": result.get("tileCount"),
                 "deblockApplied": result.get("deblockApplied", False),
@@ -622,38 +466,39 @@ def handle_upscale():
                 "processingDurationMs": total_ms,
                 "timings": timings,
                 "analysis": result.get("analysis"),
-                "resources": result.get("resources"),
+                "resources": {
+                    **(result.get("resources") or {}),
+                    "rssBeforeMb": rss_before,
+                    "rssAfterMb": rss_after,
+                },
                 "outputBase64": output_b64,
             }
         )
     except UpscalerError as exc:
         log_structured(
             logging.WARNING,
-            "upscale_rejected_or_failed",
+            "upscale_failed",
+            requestId=request_id,
             jobId=job_id,
+            toolName="image_upscaling",
             code=exc.code,
             statusCode=exc.status_code,
             retryable=exc.retryable,
             message=exc.message,
         )
         return (
-            jsonify(
-                {
-                    "code": exc.code,
-                    "message": exc.message,
-                    "retryable": exc.retryable,
-                }
-            ),
+            jsonify({"code": exc.code, "message": exc.message, "retryable": exc.retryable}),
             exc.status_code,
         )
     except Exception as exc:
-        safe_msg = sanitize_error_message(str(exc))
         log_structured(
             logging.ERROR,
             "upscale_unexpected_error",
+            requestId=request_id,
             jobId=job_id,
+            toolName="image_upscaling",
             errorType=type(exc).__name__,
-            message=safe_msg,
+            message=sanitize_error_message(str(exc)),
         )
         return (
             jsonify(
@@ -667,79 +512,308 @@ def handle_upscale():
         )
     finally:
         if acquired:
-            with _upscale_state_lock:
-                _active_upscale_requests = max(0, _active_upscale_requests - 1)
-            _upscale_admission_sem.release()
+            _release_inference_slot()
 
 
-@app.post("/api/ai/<tool_endpoint>")
-def handle_ai_tool(tool_endpoint: str):
-    if not re.fullmatch(r"[a-z0-9-]+", tool_endpoint) or tool_endpoint not in LEGACY_TOOL_HANDLERS:
-        return (
-            jsonify(
-                {
-                    "code": "UNSUPPORTED_TOOL",
-                    "message": f"Unsupported or removed AI endpoint: {tool_endpoint}",
-                }
-            ),
-            404,
-        )
+@app.post("/api/ai/color-enhance")
+def handle_color_enhance():
+    ok, payload, reason, err_code = _authorize_request()
+    if not ok:
+        return jsonify({"code": "UNAUTHORIZED_AI_REQUEST", "message": reason}), err_code
 
-    raw_body = request.get_data()
-    timestamp = request.headers.get("X-AI-Timestamp", "")
-    signature = request.headers.get("X-AI-Signature", "")
-
-    valid, reason = verify_hmac_signature(raw_body, timestamp, signature)
-    if not valid:
-        return jsonify({"code": "UNAUTHORIZED_AI_REQUEST", "message": reason}), 401
-
-    payload = request.get_json(silent=True) or {}
+    request_id = request.headers.get("X-Request-Id") or None
+    job_id = payload.get("jobId")
     input_url = payload.get("inputImageUrl")
     if not input_url:
         return jsonify({"code": "MISSING_INPUT_URL", "message": "inputImageUrl is required"}), 400
 
     settings = payload.get("settings") or {}
-    handler, default_fmt = LEGACY_TOOL_HANDLERS[tool_endpoint]
-    output_format = str(settings.get("outputFormat", default_fmt)).upper()
+    acquired = False
+    t_req_start = time.perf_counter()
+    rss_before = get_process_rss_mb()
 
-    t0 = time.perf_counter()
     try:
-        input_img, _ = fetch_input_image(input_url)
-        orig_w, orig_h = ImageOps.exif_transpose(input_img).size
-        processed_img = handler(input_img, settings)
-        output_b64, final_fmt = encode_pil_to_base64(processed_img, output_format)
-        duration_ms = round((time.perf_counter() - t0) * 1000, 1)
-    except UpscalerError as exc:
-        return jsonify({"code": exc.code, "message": exc.message, "retryable": exc.retryable}), exc.status_code
+        mode = parse_mode(settings)
+        strength = parse_strength(settings)
+        req_format = str(settings.get("outputFormat", "")).upper().strip()
+        if req_format and req_format not in SUPPORTED_OUTPUT_FORMATS:
+            raise ColorEnhanceError(
+                "UNSUPPORTED_OUTPUT_FORMAT",
+                "outputFormat must be PNG, JPEG, or WebP.",
+                status_code=400,
+            )
+
+        acquired = _acquire_inference_slot()
+        if not acquired:
+            raise ColorEnhanceError(
+                "AI_WORKER_BUSY",
+                "The image processing queue is currently busy. Please retry shortly.",
+                status_code=503,
+                retryable=True,
+            )
+
+        input_img, source_fmt, io_timings = fetch_input_image_with_timings(input_url)
+        result = color_enhancer.enhance_image(input_img, mode=mode, strength=strength)
+        del input_img
+        out_img = result["image"]
+
+        desired_fmt = req_format or (source_fmt if source_fmt in ("PNG", "JPEG", "WEBP") else "PNG")
+        if result["hasAlpha"] and desired_fmt == "JPEG":
+            desired_fmt = "PNG"
+
+        t_enc = time.perf_counter()
+        output_b64, final_fmt = encode_pil_to_base64(
+            out_img,
+            desired_fmt,
+            icc_profile=result.get("iccProfile"),
+        )
+        del out_img
+        gc.collect()
+        encode_ms = round((time.perf_counter() - t_enc) * 1000, 1)
+        total_ms = round((time.perf_counter() - t_req_start) * 1000, 1)
+        rss_after = get_process_rss_mb()
+
+        log_structured(
+            logging.INFO,
+            "color_enhance_completed",
+            requestId=request_id,
+            jobId=job_id,
+            toolName="color_enhancement",
+            mode=mode,
+            engine=result["engine"],
+            inputSize=result["originalDimensions"],
+            outputSize=result["enhancedDimensions"],
+            format=final_fmt,
+            rssBeforeMb=rss_before,
+            rssAfterMb=rss_after,
+            durationMs=total_ms,
+        )
+
+        return jsonify(
+            {
+                "jobId": job_id,
+                "toolName": payload.get("toolName") or "color_enhancement",
+                "modelId": payload.get("modelId") or "repixel-color-enhance-v1",
+                "engine": result["engine"],
+                "processingMethod": result["processingMethod"],
+                "isAIEnhanced": result["isAIEnhanced"],
+                "enhancementMode": mode,
+                "format": final_fmt,
+                "hasAlpha": result["hasAlpha"],
+                "isGrayscale": result["isGrayscale"],
+                "originalDimensions": result["originalDimensions"],
+                "enhancedDimensions": result["enhancedDimensions"],
+                "width": result["enhancedDimensions"]["width"],
+                "height": result["enhancedDimensions"]["height"],
+                "analysis": result["analysis"],
+                "processingDurationMs": total_ms,
+                "timings": {
+                    **io_timings,
+                    "inferenceMs": result["processingDurationMs"],
+                    "encodeMs": encode_ms,
+                    "totalMs": total_ms,
+                },
+                "resources": {"rssBeforeMb": rss_before, "rssAfterMb": rss_after},
+                "outputBase64": output_b64,
+            }
+        )
+    except (ColorEnhanceError, UpscalerError) as exc:
+        log_structured(
+            logging.WARNING,
+            "color_enhance_failed",
+            requestId=request_id,
+            jobId=job_id,
+            toolName="color_enhancement",
+            code=exc.code,
+            statusCode=exc.status_code,
+            retryable=exc.retryable,
+            message=exc.message,
+        )
+        return (
+            jsonify({"code": exc.code, "message": exc.message, "retryable": exc.retryable}),
+            exc.status_code,
+        )
     except Exception as exc:
-        safe_msg = sanitize_error_message(str(exc))
-        log_structured(logging.ERROR, "tool_processing_failed", tool=tool_endpoint, message=safe_msg)
+        log_structured(
+            logging.ERROR,
+            "color_enhance_unexpected_error",
+            requestId=request_id,
+            jobId=job_id,
+            toolName="color_enhancement",
+            errorType=type(exc).__name__,
+            message=sanitize_error_message(str(exc)),
+        )
         return (
             jsonify(
                 {
                     "code": "AI_PROCESSING_FAILED",
-                    "message": "AI processing failed due to an internal error.",
+                    "message": "Color enhancement failed due to an internal processing error.",
                     "retryable": False,
                 }
             ),
             500,
         )
+    finally:
+        if acquired:
+            _release_inference_slot()
 
-    return jsonify(
-        {
-            "jobId": payload.get("jobId"),
-            "toolName": payload.get("toolName"),
-            "modelId": payload.get("modelId"),
-            "format": final_fmt,
-            "originalDimensions": {"width": orig_w, "height": orig_h},
-            "enhancedDimensions": {"width": processed_img.width, "height": processed_img.height},
-            "width": processed_img.width,
-            "height": processed_img.height,
-            "processingDurationMs": duration_ms,
-            "outputBase64": output_b64,
-        }
+
+@app.post("/api/ai/restore-photo")
+def handle_restore_photo():
+    ok, payload, reason, err_code = _authorize_request()
+    if not ok:
+        return jsonify({"code": "UNAUTHORIZED_AI_REQUEST", "message": reason}), err_code
+
+    request_id = request.headers.get("X-Request-Id") or None
+    job_id = payload.get("jobId")
+    input_url = payload.get("inputImageUrl")
+    if not input_url:
+        return jsonify({"code": "MISSING_INPUT_URL", "message": "inputImageUrl is required"}), 400
+
+    settings = payload.get("settings") or {}
+    acquired = False
+    t_req_start = time.perf_counter()
+    rss_before = get_process_rss_mb()
+
+    try:
+        req_format = str(settings.get("outputFormat", "")).upper().strip()
+        if req_format and req_format not in SUPPORTED_OUTPUT_FORMATS:
+            raise PhotoRestoreError(
+                "UNSUPPORTED_OUTPUT_FORMAT",
+                "outputFormat must be PNG, JPEG, or WebP.",
+                status_code=400,
+            )
+
+        acquired = _acquire_inference_slot()
+        if not acquired:
+            raise PhotoRestoreError(
+                "AI_WORKER_BUSY",
+                "The image processing queue is currently busy. Please retry shortly.",
+                status_code=503,
+                retryable=True,
+            )
+
+        input_img, source_fmt, io_timings = fetch_input_image_with_timings(input_url)
+        result = photo_restorer.restore_image(input_img, settings=settings)
+        del input_img
+        out_img = result["image"]
+
+        desired_fmt = req_format or (source_fmt if source_fmt in ("PNG", "JPEG", "WEBP") else "PNG")
+        if result["hasAlpha"] and desired_fmt == "JPEG":
+            desired_fmt = "PNG"
+
+        t_enc = time.perf_counter()
+        output_b64, final_fmt = encode_pil_to_base64(
+            out_img,
+            desired_fmt,
+            icc_profile=result.get("iccProfile"),
+        )
+        del out_img
+        gc.collect()
+        encode_ms = round((time.perf_counter() - t_enc) * 1000, 1)
+        total_ms = round((time.perf_counter() - t_req_start) * 1000, 1)
+        rss_after = get_process_rss_mb()
+
+        log_structured(
+            logging.INFO,
+            "restore_photo_completed",
+            requestId=request_id,
+            jobId=job_id,
+            toolName="old_photo_restoration",
+            engine=result["engine"],
+            inputSize=result["originalDimensions"],
+            outputSize=result["enhancedDimensions"],
+            inpaintingApplied=result["restorationMetrics"]["inpaintingApplied"],
+            scratchPct=result["restorationMetrics"]["scratchPixelsPercent"],
+            format=final_fmt,
+            rssBeforeMb=rss_before,
+            rssAfterMb=rss_after,
+            durationMs=total_ms,
+        )
+
+        return jsonify(
+            {
+                "jobId": job_id,
+                "toolName": payload.get("toolName") or "old_photo_restoration",
+                "modelId": payload.get("modelId") or result["modelName"],
+                "engine": result["engine"],
+                "processingMethod": result["processingMethod"],
+                "isAIEnhanced": result["isAIEnhanced"],
+                "engineNotice": result["engineNotice"],
+                "colorizeRequested": result["colorizeRequested"],
+                "colorizeSupported": result["colorizeSupported"],
+                "format": final_fmt,
+                "hasAlpha": result["hasAlpha"],
+                "isGrayscale": result["isGrayscale"],
+                "originalDimensions": result["originalDimensions"],
+                "enhancedDimensions": result["enhancedDimensions"],
+                "width": result["enhancedDimensions"]["width"],
+                "height": result["enhancedDimensions"]["height"],
+                "restorationMetrics": result["restorationMetrics"],
+                "processingDurationMs": total_ms,
+                "timings": {
+                    **io_timings,
+                    "inferenceMs": result["processingDurationMs"],
+                    "encodeMs": encode_ms,
+                    "totalMs": total_ms,
+                },
+                "resources": {"rssBeforeMb": rss_before, "rssAfterMb": rss_after},
+                "outputBase64": output_b64,
+            }
+        )
+    except (PhotoRestoreError, UpscalerError) as exc:
+        log_structured(
+            logging.WARNING,
+            "restore_photo_failed",
+            requestId=request_id,
+            jobId=job_id,
+            toolName="old_photo_restoration",
+            code=exc.code,
+            statusCode=exc.status_code,
+            retryable=exc.retryable,
+            message=exc.message,
+        )
+        return (
+            jsonify({"code": exc.code, "message": exc.message, "retryable": exc.retryable}),
+            exc.status_code,
+        )
+    except Exception as exc:
+        log_structured(
+            logging.ERROR,
+            "restore_photo_unexpected_error",
+            requestId=request_id,
+            jobId=job_id,
+            toolName="old_photo_restoration",
+            errorType=type(exc).__name__,
+            message=sanitize_error_message(str(exc)),
+        )
+        return (
+            jsonify(
+                {
+                    "code": "AI_PROCESSING_FAILED",
+                    "message": "Photo restoration failed due to an internal processing error.",
+                    "retryable": False,
+                }
+            ),
+            500,
+        )
+    finally:
+        if acquired:
+            _release_inference_slot()
+
+
+@app.post("/api/ai/<tool_endpoint>")
+def handle_removed_or_unknown_tool(tool_endpoint: str):
+    return (
+        jsonify(
+            {
+                "code": "UNSUPPORTED_TOOL",
+                "message": f"Unsupported or removed AI endpoint: {tool_endpoint}",
+            }
+        ),
+        404,
     )
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=PORT, threaded=True)
+    app.run(host="0.0.0.0", port=PORT, debug=False)

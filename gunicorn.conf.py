@@ -1,7 +1,7 @@
 import os
 
-# Single-worker gthread prevents duplicate PyTorch/Real-ESRGAN model copies in RAM
-# while keeping /health responsive during active inference.
+# Single-worker gthread keeps memory minimal (~70-180 MB RSS) while allowing
+# /health to answer immediately during active image processing.
 port = os.environ.get("AI_SERVICE_PORT") or os.environ.get("PORT") or "8000"
 bind = f"0.0.0.0:{port}"
 
@@ -9,13 +9,11 @@ workers = 1
 worker_class = "gthread"
 threads = int(os.environ.get("GUNICORN_THREADS", "2"))
 
-# Match REPIXEL_PROCESSING_TIMEOUT_SEC (300s) + encoding/download headroom
-# so Gunicorn never SIGKILLs a worker mid-inference (which causes HTTP 502).
-timeout = int(os.environ.get("GUNICORN_TIMEOUT", "330"))
-graceful_timeout = 30
+# Exceeds AI_REQUEST_TIMEOUT (120s) with download/encode headroom.
+timeout = int(os.environ.get("GUNICORN_TIMEOUT", "150"))
+graceful_timeout = 20
 keepalive = 5
 
-# Do not recycle the single worker and force reloading 128 MB of model weights.
 max_requests = 0
 
 accesslog = "-"
