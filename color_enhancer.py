@@ -52,7 +52,7 @@ class ColorEnhanceConfig:
                 int(
                     os.environ.get("REPIXEL_COLOR_MAX_INPUT_DIM")
                     or os.environ.get("MAX_INPUT_DIM")
-                    or "2048"
+                    or "4096"
                 ),
             ),
             analysis_max_dim=max(128, int(os.environ.get("REPIXEL_COLOR_ANALYSIS_MAX_DIM", "768"))),
@@ -350,23 +350,28 @@ def _apply_enhancement_gray(l_u8: np.ndarray, plan: dict[str, float]) -> np.ndar
     if plan["correctionApplied"] < 1e-4:
         return l_u8
 
-    l_norm = l_u8.astype(np.float32) / 255.0
-    toned = _apply_tone_curve(
-        l_norm,
-        gamma=plan["gamma"],
-        contrast=plan["contrast"],
-        shadow_lift=plan["shadowLift"],
-        highlight_compress=plan["highlightCompress"],
-    )
-    toned_u8 = np.clip(toned * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    h, w = l_u8.shape[:2]
+    out = np.empty_like(l_u8)
+    strip_rows = 512
+    for y0 in range(0, h, strip_rows):
+        y1 = min(h, y0 + strip_rows)
+        l_norm = l_u8[y0:y1, :].astype(np.float32) / 255.0
+        toned = _apply_tone_curve(
+            l_norm,
+            gamma=plan["gamma"],
+            contrast=plan["contrast"],
+            shadow_lift=plan["shadowLift"],
+            highlight_compress=plan["highlightCompress"],
+        )
+        out[y0:y1, :] = np.clip(toned * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
     if plan["claheBlend"] > 0.01:
         clahe = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8))
-        l_clahe = clahe.apply(toned_u8).astype(np.float32)
-        blended = toned_u8.astype(np.float32) * (1.0 - plan["claheBlend"]) + l_clahe * plan["claheBlend"]
-        return np.clip(blended + 0.5, 0, 255).astype(np.uint8)
+        l_clahe = clahe.apply(out)
+        cv2.addWeighted(out, 1.0 - plan["claheBlend"], l_clahe, plan["claheBlend"], 0.0, dst=out)
+        del l_clahe
 
-    return toned_u8
+    return out
 
 
 def _apply_enhancement_rgb(
@@ -377,56 +382,80 @@ def _apply_enhancement_rgb(
     if plan["correctionApplied"] < 1e-4:
         return rgb_u8
 
-    bgr_u8 = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR)
-    skin_mask = _compute_skin_mask(bgr_u8)
+    h, w = rgb_u8.shape[:2]
+    out_rgb = np.empty_like(rgb_u8)
+    use_clahe = plan["claheBlend"] > 0.01
+    use_wb = plan["wbStrength"] > 0.01
+    use_vibrance = plan["vibrance"] > 0.005
 
-    # 1. Color-space-aware LAB luminance + gentle neutral white balance
-    lab = cv2.cvtColor(bgr_u8, cv2.COLOR_BGR2LAB).astype(np.float32)
-    l_norm = lab[:, :, 0] / 255.0
-    a_ch = lab[:, :, 1] - 128.0
-    b_ch = lab[:, :, 2] - 128.0
+    a_delta = float(np.clip(stats["aShift"] * plan["wbStrength"], -12.0, 12.0)) if use_wb else 0.0
+    b_delta = float(np.clip(stats["bShift"] * plan["wbStrength"], -12.0, 12.0)) if use_wb else 0.0
 
-    # Tone curve in float32 avoids banding and protects highlights/shadows
-    l_toned = _apply_tone_curve(
-        l_norm,
+    # Precompute a smooth 256-entry tone LUT so global CLAHE sees consistent luminance
+    # across the entire image with minimal memory (1 byte/pixel).
+    lut_x = np.arange(256, dtype=np.float32) / 255.0
+    lut_y = _apply_tone_curve(
+        lut_x,
         gamma=plan["gamma"],
         contrast=plan["contrast"],
         shadow_lift=plan["shadowLift"],
         highlight_compress=plan["highlightCompress"],
     )
+    tone_lut = np.clip(lut_y * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
-    if plan["claheBlend"] > 0.01:
-        l_toned_u8 = np.clip(l_toned * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    clahe_l_full: np.ndarray | None = None
+    if use_clahe:
+        # Compute full-frame uint8 L once so CLAHE tiles match seamlessly across strips
+        l_guide = np.empty((h, w), dtype=np.uint8)
+        for y0 in range(0, h, 512):
+            y1 = min(h, y0 + 512)
+            strip_bgr = cv2.cvtColor(rgb_u8[y0:y1, :], cv2.COLOR_RGB2BGR)
+            strip_lab = cv2.cvtColor(strip_bgr, cv2.COLOR_BGR2LAB)
+            l_guide[y0:y1, :] = cv2.LUT(strip_lab[:, :, 0], tone_lut)
         clahe = cv2.createCLAHE(clipLimit=1.4, tileGridSize=(8, 8))
-        l_clahe = clahe.apply(l_toned_u8).astype(np.float32) / 255.0
-        l_toned = l_toned * (1.0 - plan["claheBlend"]) + l_clahe * plan["claheBlend"]
+        clahe_l_full = clahe.apply(l_guide)
+        cv2.addWeighted(l_guide, 1.0 - plan["claheBlend"], clahe_l_full, plan["claheBlend"], 0.0, dst=clahe_l_full)
+        del l_guide
 
-    lab[:, :, 0] = np.clip(l_toned * 255.0, 0.0, 255.0)
+    strip_rows = 512
+    for y0 in range(0, h, strip_rows):
+        y1 = min(h, y0 + strip_rows)
+        strip_bgr = cv2.cvtColor(rgb_u8[y0:y1, :], cv2.COLOR_RGB2BGR)
+        skin_mask = _compute_skin_mask(strip_bgr) if (use_wb or use_vibrance) else None
 
-    # Gentle white-balance centering damped on skin tones & clamped strictly
-    if plan["wbStrength"] > 0.01:
-        wb_factor = 1.0 - 0.55 * skin_mask
-        a_delta = float(np.clip(stats["aShift"] * plan["wbStrength"], -12.0, 12.0))
-        b_delta = float(np.clip(stats["bShift"] * plan["wbStrength"], -12.0, 12.0))
-        lab[:, :, 1] = np.clip(128.0 + a_ch - a_delta * wb_factor, 0.0, 255.0)
-        lab[:, :, 2] = np.clip(128.0 + b_ch - b_delta * wb_factor, 0.0, 255.0)
+        lab = cv2.cvtColor(strip_bgr, cv2.COLOR_BGR2LAB)
+        if clahe_l_full is not None:
+            lab[:, :, 0] = clahe_l_full[y0:y1, :]
+        else:
+            lab[:, :, 0] = cv2.LUT(lab[:, :, 0], tone_lut)
 
-    merged_bgr = cv2.cvtColor(np.clip(lab + 0.5, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+        if use_wb and skin_mask is not None:
+            wb_factor = 1.0 - 0.55 * skin_mask
+            a_f = lab[:, :, 1].astype(np.float32) - a_delta * wb_factor
+            b_f = lab[:, :, 2].astype(np.float32) - b_delta * wb_factor
+            lab[:, :, 1] = np.clip(a_f + 0.5, 0.0, 255.0).astype(np.uint8)
+            lab[:, :, 2] = np.clip(b_f + 0.5, 0.0, 255.0).astype(np.uint8)
 
-    # 2. Controlled skin-safe vibrance (protects already-saturated pixels & skin tones)
-    if plan["vibrance"] > 0.005:
-        hsv = cv2.cvtColor(merged_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
-        sat_norm = hsv[:, :, 1] / 255.0
-        # Non-linear roll-off: boosts muted colors without clipping vivid colors
-        room = (1.0 - sat_norm) ** 1.15
-        skin_protection = 1.0 - 0.70 * skin_mask
-        # Avoid amplifying noise in near-black shadows
-        luma_gate = np.clip((hsv[:, :, 2] / 255.0 - 0.05) / 0.15, 0.0, 1.0)
-        gain = 1.0 + plan["vibrance"] * room * skin_protection * luma_gate
-        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * gain, 0.0, 255.0)
-        merged_bgr = cv2.cvtColor(np.clip(hsv + 0.5, 0, 255).astype(np.uint8), cv2.COLOR_HSV2BGR)
+        merged_bgr = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+        del lab
 
-    return cv2.cvtColor(merged_bgr, cv2.COLOR_BGR2RGB)
+        if use_vibrance and skin_mask is not None:
+            hsv = cv2.cvtColor(merged_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
+            sat_norm = hsv[:, :, 1] / 255.0
+            room = (1.0 - sat_norm) ** 1.15
+            skin_protection = 1.0 - 0.70 * skin_mask
+            luma_gate = np.clip((hsv[:, :, 2] / 255.0 - 0.05) / 0.15, 0.0, 1.0)
+            gain = 1.0 + plan["vibrance"] * room * skin_protection * luma_gate
+            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * gain, 0.0, 255.0)
+            merged_bgr = cv2.cvtColor(np.clip(hsv + 0.5, 0, 255).astype(np.uint8), cv2.COLOR_HSV2BGR)
+            del hsv
+
+        out_rgb[y0:y1, :] = cv2.cvtColor(merged_bgr, cv2.COLOR_BGR2RGB)
+        del merged_bgr, strip_bgr, skin_mask
+
+    if clahe_l_full is not None:
+        del clahe_l_full
+    return out_rgb
 
 
 class ColorEnhancer:

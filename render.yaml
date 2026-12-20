@@ -13,11 +13,11 @@ services:
       - key: AI_SERVICE_SECRET
         sync: false
       - key: MAX_INPUT_DIM
-        value: "2048"
+        value: "4096"
       - key: REPIXEL_MAX_OUTPUT_DIM
-        value: "6144"
+        value: "8192"
       - key: MAX_UPLOAD_MB
-        value: "5"
+        value: "10"
       - key: MAX_CONCURRENT_INFERENCES
         value: "1"
       - key: MAX_WAITING_REQUESTS

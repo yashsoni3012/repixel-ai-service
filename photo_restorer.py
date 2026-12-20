@@ -75,7 +75,7 @@ class PhotoRestoreConfig:
                 int(
                     os.environ.get("REPIXEL_RESTORE_MAX_INPUT_DIM")
                     or os.environ.get("MAX_INPUT_DIM")
-                    or "2048"
+                    or "4096"
                 ),
             ),
             timeout_sec=max(
@@ -214,10 +214,11 @@ def _recover_fading_brightness_contrast(
     if enable_fading and 12.0 < span < 175.0 and p2 >= 45.0:
         target_lo = max(8.0, p2 - min(42.0, (p2 - 8.0) * 0.55))
         target_hi = min(247.0, p98 + min(42.0, (247.0 - p98) * 0.55))
-        stretched = (out_l.astype(np.float32) - p2) * ((target_hi - target_lo) / span) + target_lo
-        np.clip(stretched, 0.0, 255.0, out=stretched)
+        lut_x = np.arange(256, dtype=np.float32)
+        lut_s = np.clip((lut_x - p2) * ((target_hi - target_lo) / span) + target_lo, 0.0, 255.0).astype(np.uint8)
+        stretched = cv2.LUT(out_l, lut_s)
         blend = min(0.50, 0.16 + strength * 0.32)
-        out_l = cv2.addWeighted(stretched.astype(np.uint8), blend, out_l, 1.0 - blend, 0)
+        out_l = cv2.addWeighted(stretched, blend, out_l, 1.0 - blend, 0)
         del stretched
         fading_corrected = True
 
@@ -240,24 +241,42 @@ def _recover_fading_brightness_contrast(
 
 
 def _anti_ringing_mild_sharpen(img_u8: np.ndarray, amount: float) -> np.ndarray:
-    """Gentle edge-gated unsharp mask with local min/max clamping (zero halos)."""
+    """Gentle edge-gated unsharp mask with local min/max clamping (strip-processed for low RAM)."""
     if amount <= 0.02:
         return img_u8
-    img_f = img_u8.astype(np.float32)
-    blurred = cv2.GaussianBlur(img_f, (0, 0), sigmaX=1.0, sigmaY=1.0)
-    detail = img_f - blurred
-    del blurred
 
-    mask = np.clip((np.abs(detail) - 4.0) / 10.0, 0.0, 1.0)
-    sharpened = img_f + detail * (amount * mask)
-    del detail, mask, img_f
-
+    h = img_u8.shape[0]
+    out = np.empty_like(img_u8)
     kernel = np.ones((3, 3), np.uint8)
-    lo = cv2.erode(img_u8, kernel).astype(np.float32) - 3.0
-    hi = cv2.dilate(img_u8, kernel).astype(np.float32) + 3.0
-    np.clip(sharpened, np.maximum(0.0, lo), np.minimum(255.0, hi), out=sharpened)
-    del lo, hi
-    return (sharpened + 0.5).astype(np.uint8)
+    strip_rows = 512
+    pad = 4
+
+    for y0 in range(0, h, strip_rows):
+        y1 = min(h, y0 + strip_rows)
+        py0 = max(0, y0 - pad)
+        py1 = min(h, y1 + pad)
+        patch = img_u8[py0:py1]
+
+        img_f = patch.astype(np.float32)
+        blurred = cv2.GaussianBlur(img_f, (0, 0), sigmaX=1.0, sigmaY=1.0)
+        detail = img_f - blurred
+        del blurred
+
+        mask = np.clip((np.abs(detail) - 4.0) / 10.0, 0.0, 1.0)
+        sharpened = img_f + detail * (amount * mask)
+        del detail, mask, img_f
+
+        lo = cv2.erode(patch, kernel).astype(np.float32) - 3.0
+        hi = cv2.dilate(patch, kernel).astype(np.float32) + 3.0
+        np.clip(sharpened, np.maximum(0.0, lo), np.minimum(255.0, hi), out=sharpened)
+        del lo, hi
+
+        top = y0 - py0
+        bottom = top + (y1 - y0)
+        out[y0:y1] = (sharpened[top:bottom] + 0.5).astype(np.uint8)
+        del sharpened
+
+    return out
 
 
 class LightweightPhotoRestorer:
@@ -432,10 +451,12 @@ class LightweightPhotoRestorer:
                     b_shift = float(np.clip((128.0 - float(b_sample.mean())) * 0.32 * strength, -10.0, 10.0))
                     del a_sample, b_sample
                     if abs(a_shift) >= 1.8:
-                        a_ch = np.clip(a_ch.astype(np.float32) + a_shift, 0, 255).astype(np.uint8)
+                        lut_a = np.clip(np.arange(256, dtype=np.float32) + a_shift, 0, 255).astype(np.uint8)
+                        a_ch = cv2.LUT(a_ch, lut_a)
                         cast_neutralized = True
                     if abs(b_shift) >= 1.8:
-                        b_ch = np.clip(b_ch.astype(np.float32) + b_shift, 0, 255).astype(np.uint8)
+                        lut_b = np.clip(np.arange(256, dtype=np.float32) + b_shift, 0, 255).astype(np.uint8)
+                        b_ch = cv2.LUT(b_ch, lut_b)
                         cast_neutralized = True
 
                 merged_bgr = cv2.cvtColor(cv2.merge((l_ch, a_ch, b_ch)), cv2.COLOR_LAB2BGR)

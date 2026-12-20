@@ -214,11 +214,11 @@ class UpscalerConfig:
 
         max_input_dim = max(
             64,
-            int(os.environ.get("MAX_INPUT_DIM") or os.environ.get("REPIXEL_MAX_INPUT_DIM") or "2048"),
+            int(os.environ.get("MAX_INPUT_DIM") or os.environ.get("REPIXEL_MAX_INPUT_DIM") or "4096"),
         )
         max_output_dim = max(
             256,
-            int(os.environ.get("REPIXEL_MAX_OUTPUT_DIM", "6144")),
+            int(os.environ.get("REPIXEL_MAX_OUTPUT_DIM", "8192")),
         )
         timeout_sec = max(
             10,
@@ -507,9 +507,10 @@ class LightweightUpscalerManager:
         target_w = orig_w * scale
         target_h = orig_h * scale
         if target_w > self.config.max_output_dim or target_h > self.config.max_output_dim:
+            hint = " Please try 2x upscale instead." if scale == 4 else " Please upload a smaller image."
             raise UpscalerError(
                 "OUTPUT_TOO_LARGE",
-                f"Requested {scale}x output ({target_w}x{target_h}) exceeds maximum allowed output dimension ({self.config.max_output_dim}px).",
+                f"Requested {scale}x output ({target_w}x{target_h}) exceeds maximum allowed output dimension ({self.config.max_output_dim}px).{hint}",
                 status_code=400,
             )
 

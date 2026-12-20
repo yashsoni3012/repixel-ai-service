@@ -76,7 +76,7 @@ PORT = int(os.environ.get("AI_SERVICE_PORT") or os.environ.get("PORT") or "8000"
 MAX_TIMESTAMP_SKEW_SECONDS = 300
 
 # Strict low-RAM defaults (override via env after benchmarking)
-MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "5"))
+MAX_UPLOAD_MB = float(os.environ.get("MAX_UPLOAD_MB", "10"))
 MAX_DOWNLOAD_BYTES = int(
     os.environ.get("REPIXEL_MAX_INPUT_BYTES", str(int(max(1.0, MAX_UPLOAD_MB) * 1024 * 1024)))
 )
@@ -181,12 +181,28 @@ def fetch_input_image_with_timings(image_url: str) -> tuple[Image.Image, str, di
         )
 
     t_dl = time.perf_counter()
-    req = urllib.request.Request(
-        image_url,
-        headers={"User-Agent": f"RePixel-AI-Service/{SERVICE_VERSION}"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = resp.read(MAX_DOWNLOAD_BYTES + 1)
+    data = None
+    last_dl_err = None
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(
+                image_url,
+                headers={"User-Agent": f"RePixel-AI-Service/{SERVICE_VERSION}"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read(MAX_DOWNLOAD_BYTES + 1)
+            break
+        except Exception as exc:
+            last_dl_err = exc
+            if attempt == 0:
+                time.sleep(1.0)
+    if data is None:
+        raise UpscalerError(
+            "INPUT_DOWNLOAD_FAILED",
+            "Unable to download input image from storage. Please try again.",
+            status_code=502,
+            retryable=True,
+        ) from last_dl_err
     download_ms = round((time.perf_counter() - t_dl) * 1000, 1)
 
     if len(data) > MAX_DOWNLOAD_BYTES:
@@ -199,8 +215,16 @@ def fetch_input_image_with_timings(image_url: str) -> tuple[Image.Image, str, di
         raise UpscalerError("EMPTY_IMAGE", "Input image file is empty.", status_code=400)
 
     t_dec = time.perf_counter()
-    img = Image.open(io.BytesIO(data))
-    img.load()
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+    except Exception as exc:
+        raise UpscalerError(
+            "INVALID_IMAGE",
+            "Uploaded file could not be decoded as a valid image.",
+            status_code=400,
+            retryable=False,
+        ) from exc
     decode_ms = round((time.perf_counter() - t_dec) * 1000, 1)
     del data
 
