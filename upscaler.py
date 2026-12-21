@@ -40,7 +40,8 @@ ENGINE_ID = "standard_lanczos_ibp"
 PROCESSING_METHOD = "Standard High-Quality Upscaling"
 ENGINE_LABEL = "Standard High-Quality Upscaling (CPU Low-RAM)"
 FALLBACK_REASON = (
-    "Running the lightweight 512 MB CPU-only profile (Lanczos4 + gentle Iterative Back-Projection). "
+    "Running the lightweight 512 MB CPU-only profile (Lanczos4 + mild noise reduction + "
+    "luminance Iterative Back-Projection + edge-gated sharpening). "
     "Neural AI super-resolution (e.g. Real-ESRGAN) is disabled on this low-RAM host."
 )
 
@@ -301,10 +302,34 @@ def analyze_image(
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     edge_density = float(np.mean(np.sqrt(gx * gx + gy * gy) > 65.0))
 
-    blockiness = 1.0
+    # Fast Immerkaer noise sigma estimate (<0.5 ms) on a native-resolution center crop
+    # so downsampling never averages away real sensor/compression noise.
+    h_full, w_full = img.height, img.width
+    if h_full > 256 or w_full > 256:
+        cw = min(256, w_full)
+        ch = min(256, h_full)
+        cx0 = (w_full - cw) // 2
+        cy0 = (h_full - ch) // 2
+        noise_crop = img.crop((cx0, cy0, cx0 + cw, cy0 + ch)).convert("L")
+        noise_gray = np.array(noise_crop, dtype=np.float32)
+    else:
+        noise_gray = gray.astype(np.float32)
+
+    noise_level = 0.0
+    if noise_gray.shape[0] >= 8 and noise_gray.shape[1] >= 8:
+        noise_kernel = np.array([[1.0, -2.0, 1.0], [-2.0, 4.0, -2.0], [1.0, -2.0, 1.0]], dtype=np.float32)
+        resp = cv2.filter2D(noise_gray, cv2.CV_32F, noise_kernel)
+        inner = np.abs(resp[1:-1, 1:-1])
+        # Use median-based robust scale so sharp edges don't masquerade as noise
+        mad_sigma = float(np.median(inner)) * 1.4826 / 6.0
+        mean_sigma = float(np.mean(inner)) * (np.sqrt(0.5 * np.pi) / 6.0)
+        noise_level = min(mean_sigma, mad_sigma) if mad_sigma > 0 else mean_sigma
+
+    gf = gray.astype(np.float32)
     h_g, w_g = gray.shape
+
+    blockiness = 1.0
     if h_g >= 24 and w_g >= 24:
-        gf = gray.astype(np.float32)
         h_diff = np.abs(np.diff(gf, axis=1))
         v_diff = np.abs(np.diff(gf, axis=0))
         hb = float(np.mean(h_diff[:, 7::8])) if h_diff.shape[1] >= 8 else 0.0
@@ -324,23 +349,176 @@ def analyze_image(
         "megapixels": megapixels,
         "sharpness": round(sharpness, 1),
         "edgeDensity": round(edge_density, 3),
+        "noiseLevel": round(noise_level, 2),
         "blockinessScore": round(blockiness, 3),
     }
 
 
-def _apply_gentle_jpeg_deblock(arr_u8: np.ndarray, strength: float) -> np.ndarray:
-    """Gentle chroma/luma bilateral pass only for visibly blocky JPEG sources."""
-    if strength <= 0.02 or arr_u8.ndim != 3 or arr_u8.shape[2] != 3:
-        return arr_u8
-    ycrcb = cv2.cvtColor(arr_u8, cv2.COLOR_RGB2YCrCb)
-    y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
-    sigma_c = 8 + strength * 20
-    cr_ch = cv2.bilateralFilter(cr_ch, 5, sigma_c, sigma_c)
-    cb_ch = cv2.bilateralFilter(cb_ch, 5, sigma_c, sigma_c)
-    y_blend = min(0.35, strength * 1.1)
-    y_soft = cv2.bilateralFilter(y_ch, 5, 5 + strength * 12, 5 + strength * 12)
+def _plan_upscale_enhancement(
+    analysis: dict[str, Any],
+    scale: int,
+    base_ibp_iterations: int,
+    is_grayscale: bool,
+    auto_deblock_jpeg: bool,
+    detected_fmt: str,
+) -> dict[str, Any]:
+    """
+    Choose gentle, image-adaptive parameters for Lanczos4 + mild denoise + Y-IBP
+    + halo-free edge sharpening. Avoids oversharpening crisp text/graphics and
+    avoids magnifying grain on noisy or compressed photos.
+    """
+    sharpness = float(analysis.get("sharpness", 250.0))
+    noise_level = float(analysis.get("noiseLevel", 0.0))
+    blockiness = float(analysis.get("blockinessScore", 1.0))
+    edge_density = float(analysis.get("edgeDensity", 0.1))
+
+    # Mild noise reduction: skip on ultra-clean graphics/text, scale gently on noisy photos
+    jpeg_blocky = (
+        auto_deblock_jpeg
+        and not is_grayscale
+        and detected_fmt in ("JPEG", "JPG")
+        and blockiness >= 1.15
+        and edge_density < 0.25
+    )
+    if noise_level >= 2.5 or jpeg_blocky:
+        noise_factor = max(0.0, (noise_level - 2.0) / 14.0)
+        block_factor = max(0.0, (blockiness - 1.10) * 0.55) if jpeg_blocky else 0.0
+        denoise_strength = float(np.clip(max(noise_factor, block_factor), 0.08, 0.30))
+    else:
+        denoise_strength = 0.0
+
+    # Adaptive IBP gain (damped on noisy images so grain is never amplified)
+    base_gain = 0.34 if scale == 2 else 0.30
+    if noise_level > 6.0:
+        ibp_gain = round(max(0.18, base_gain - (noise_level - 6.0) * 0.014), 3)
+    else:
+        ibp_gain = base_gain
+
+    # Adaptive intelligent edge sharpening on luminance (Y) only
+    if sharpness < 180.0:
+        sharpen_amount = 0.42 if scale == 2 else 0.38
+    elif sharpness < 750.0:
+        sharpen_amount = 0.32 if scale == 2 else 0.30
+    else:
+        sharpen_amount = 0.22 if scale == 2 else 0.20
+
+    # Slightly reduce sharpening on visibly noisy photos & raise dead-zone floor
+    if noise_level > 4.0:
+        sharpen_amount *= max(0.62, 1.0 - (noise_level - 4.0) * 0.028)
+    edge_threshold = float(np.clip(2.8 + max(0.0, noise_level - 1.8) * 0.45, 2.8, 7.5))
+    sharpen_sigma = 0.85 if scale == 2 else 1.05
+    clamp_margin = 3.5 if scale == 2 else 4.0
+
+    return {
+        "denoiseStrength": round(denoise_strength, 3),
+        "deblockApplied": bool(jpeg_blocky and denoise_strength > 0.02),
+        "noiseReductionApplied": bool(denoise_strength > 0.02),
+        "ibpIterations": int(base_ibp_iterations),
+        "ibpGain": round(ibp_gain, 3),
+        "sharpenAmount": round(float(sharpen_amount), 3),
+        "sharpenSigma": sharpen_sigma,
+        "edgeThreshold": round(edge_threshold, 2),
+        "clampMargin": clamp_margin,
+        "edgeSharpenApplied": bool(sharpen_amount > 0.02),
+    }
+
+
+def _apply_mild_denoise_y_and_chroma(
+    y_ch: np.ndarray,
+    cr_ch: np.ndarray | None,
+    cb_ch: np.ndarray | None,
+    strength: float,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """
+    Mild edge-preserving bilateral denoising applied per tile before upscaling.
+    Chroma channels receive slightly stronger smoothing than luminance so color
+    speckle disappears while true textures and sharp edges remain crisp.
+    """
+    if strength <= 0.02:
+        return y_ch, cr_ch, cb_ch
+
+    # Very light luma blend so real fine details/skin texture are preserved
+    luma_sigma = 6.0 + strength * 18.0
+    y_soft = cv2.bilateralFilter(y_ch, 5, luma_sigma, luma_sigma)
+    y_blend = min(0.28, strength * 0.90)
     y_out = cv2.addWeighted(y_soft, y_blend, y_ch, 1.0 - y_blend, 0)
-    return cv2.cvtColor(cv2.merge((y_out, cr_ch, cb_ch)), cv2.COLOR_YCrCb2RGB)
+    del y_soft
+
+    cr_out = cr_ch
+    cb_out = cb_ch
+    if cr_ch is not None and cb_ch is not None:
+        chroma_sigma = 10.0 + strength * 26.0
+        cr_soft = cv2.bilateralFilter(cr_ch, 5, chroma_sigma, chroma_sigma)
+        cb_soft = cv2.bilateralFilter(cb_ch, 5, chroma_sigma, chroma_sigma)
+        c_blend = min(0.55, 0.20 + strength * 1.15)
+        cr_out = cv2.addWeighted(cr_soft, c_blend, cr_ch, 1.0 - c_blend, 0)
+        cb_out = cv2.addWeighted(cb_soft, c_blend, cb_ch, 1.0 - c_blend, 0)
+        del cr_soft, cb_soft
+
+    return y_out, cr_out, cb_out
+
+
+def _enhance_luma_plane_u8(
+    lr_y_u8: np.ndarray,
+    scale: int,
+    params: dict[str, Any],
+) -> np.ndarray:
+    """
+    Resample a single luminance (Y / L) plane with Lanczos4, apply gentle
+    Iterative Back-Projection (IBP) and intelligent edge-gated unsharp masking,
+    then clamp strictly to the local LINEAR neighborhood to eliminate halos,
+    ringing, and artificial textures. Uses 1-channel float32 (3x less RAM).
+    """
+    h, w = lr_y_u8.shape[:2]
+    target_w = w * scale
+    target_h = h * scale
+
+    hr_u8 = cv2.resize(lr_y_u8, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+    iterations = int(params.get("ibpIterations", 2))
+    ibp_gain = float(params.get("ibpGain", 0.34))
+    sharpen_amount = float(params.get("sharpenAmount", 0.30))
+    sharpen_sigma = float(params.get("sharpenSigma", 0.85))
+    edge_threshold = float(params.get("edgeThreshold", 3.0))
+    clamp_margin = float(params.get("clampMargin", 3.5))
+
+    if iterations <= 0 and sharpen_amount <= 0.02:
+        return hr_u8
+
+    hr_f = hr_u8.astype(np.float32)
+    del hr_u8
+
+    # 1. Luminance-only Iterative Back-Projection (recovers crisp structural contrast)
+    if iterations > 0 and ibp_gain > 0.0:
+        lr_f = lr_y_u8.astype(np.float32)
+        for _ in range(iterations):
+            sim_lr = cv2.resize(hr_f, (w, h), interpolation=cv2.INTER_AREA)
+            residual_lr = lr_f - sim_lr
+            del sim_lr
+            residual_hr = cv2.resize(residual_lr, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
+            del residual_lr
+            hr_f += ibp_gain * residual_hr
+            del residual_hr
+            np.clip(hr_f, 0.0, 255.0, out=hr_f)
+        del lr_f
+
+    # 2. Intelligent edge-gated sharpening (dead-zone protects smooth skin/sky from grain)
+    if sharpen_amount > 0.02:
+        blurred = cv2.GaussianBlur(hr_f, (0, 0), sigmaX=sharpen_sigma, sigmaY=sharpen_sigma)
+        detail = hr_f - blurred
+        del blurred
+        edge_mask = np.clip((np.abs(detail) - edge_threshold) / 9.0, 0.0, 1.0)
+        hr_f += detail * (sharpen_amount * edge_mask)
+        del detail, edge_mask
+
+    # 3. Strict local min/max anti-ringing clamp against smooth LINEAR neighborhood
+    base = cv2.resize(lr_y_u8, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+    kernel = np.ones((3, 3), np.uint8)
+    lo = cv2.erode(base, kernel).astype(np.float32) - clamp_margin
+    hi = cv2.dilate(base, kernel).astype(np.float32) + clamp_margin
+    del base
+    np.clip(hr_f, np.maximum(0.0, lo), np.minimum(255.0, hi), out=hr_f)
+    del lo, hi
+    return (hr_f + 0.5).astype(np.uint8)
 
 
 def _upscale_tile_lanczos_ibp(
@@ -348,42 +526,54 @@ def _upscale_tile_lanczos_ibp(
     scale: int,
     iterations: int = 2,
     gain: float = 0.35,
+    params: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """
-    High-quality conventional Lanczos4 upscaling with gentle Iterative Back-Projection (IBP)
-    and strict local min/max anti-ringing clamping to preserve natural edges & colors.
+    Lightweight high-quality tile upscaler:
+      - RGB tiles: YCrCb chroma-safe Lanczos4 + mild bilateral denoise +
+        luminance-only IBP + edge-gated halo-free sharpening (preserves original colors).
+      - Grayscale tiles: direct single-channel Lanczos4 + mild denoise + IBP + sharpening.
     """
+    eff_params = dict(params) if params is not None else {
+        "denoiseStrength": 0.0,
+        "ibpIterations": iterations,
+        "ibpGain": gain,
+        "sharpenAmount": 0.30,
+        "sharpenSigma": 0.85 if scale == 2 else 1.05,
+        "edgeThreshold": 3.0,
+        "clampMargin": 3.5 if scale == 2 else 4.0,
+    }
+    denoise_strength = float(eff_params.get("denoiseStrength", 0.0))
+
+    if tile_u8.ndim == 2:
+        y_src, _, _ = _apply_mild_denoise_y_and_chroma(tile_u8, None, None, denoise_strength)
+        return _enhance_luma_plane_u8(y_src, scale, eff_params)
+
     h, w = tile_u8.shape[:2]
     target_w = w * scale
     target_h = h * scale
 
-    hr_u8 = cv2.resize(tile_u8, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
-    if iterations <= 0:
-        return hr_u8
+    ycrcb = cv2.cvtColor(tile_u8, cv2.COLOR_RGB2YCrCb)
+    y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
+    del ycrcb
 
-    lr_f = tile_u8.astype(np.float32)
-    hr_f = hr_u8.astype(np.float32)
-    del hr_u8
+    y_clean, cr_clean, cb_clean = _apply_mild_denoise_y_and_chroma(
+        y_ch, cr_ch, cb_ch, denoise_strength
+    )
+    del y_ch, cr_ch, cb_ch
 
-    for _ in range(iterations):
-        sim_lr = cv2.resize(hr_f, (w, h), interpolation=cv2.INTER_AREA)
-        residual_lr = lr_f - sim_lr
-        del sim_lr
-        residual_hr = cv2.resize(residual_lr, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
-        del residual_lr
-        hr_f += gain * residual_hr
-        del residual_hr
-        np.clip(hr_f, 0.0, 255.0, out=hr_f)
+    y_hr = _enhance_luma_plane_u8(y_clean, scale, eff_params)
+    del y_clean
 
-    # Anti-ringing clamp against smooth Lanczos local neighborhood
-    base = cv2.resize(tile_u8, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-    kernel = np.ones((3, 3), np.uint8)
-    lo = cv2.erode(base, kernel).astype(np.float32) - 4.0
-    hi = cv2.dilate(base, kernel).astype(np.float32) + 4.0
-    del base
-    np.clip(hr_f, np.maximum(0.0, lo), np.minimum(255.0, hi), out=hr_f)
-    del lo, hi, lr_f
-    return (hr_f + 0.5).astype(np.uint8)
+    cr_hr = cv2.resize(cr_clean, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+    cb_hr = cv2.resize(cb_clean, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
+    del cr_clean, cb_clean
+
+    out_ycrcb = cv2.merge((y_hr, cr_hr, cb_hr))
+    del y_hr, cr_hr, cb_hr
+    out_rgb = cv2.cvtColor(out_ycrcb, cv2.COLOR_YCrCb2RGB)
+    del out_ycrcb
+    return out_rgb
 
 
 class LightweightUpscalerManager:
@@ -406,6 +596,7 @@ class LightweightUpscalerManager:
         scale: int,
         iterations: int,
         deadline: float,
+        params: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, int]:
         h, w = arr_u8.shape[:2]
         out_h = h * scale
@@ -422,7 +613,7 @@ class LightweightUpscalerManager:
                     status_code=504,
                     retryable=True,
                 )
-            return _upscale_tile_lanczos_ibp(arr_u8, scale, iterations=iterations), 1
+            return _upscale_tile_lanczos_ibp(arr_u8, scale, iterations=iterations, params=params), 1
 
         # Preallocate uint8 output directly (4x smaller than float32 accumulator!)
         out_shape = (out_h, out_w, arr_u8.shape[2]) if arr_u8.ndim == 3 else (out_h, out_w)
@@ -453,7 +644,7 @@ class LightweightUpscalerManager:
                 in_x1 = x1 + pad_right
 
                 tile = arr_u8[in_y0:in_y1, in_x0:in_x1]
-                tile_out = _upscale_tile_lanczos_ibp(tile, scale, iterations=iterations)
+                tile_out = _upscale_tile_lanczos_ibp(tile, scale, iterations=iterations, params=params)
                 tile_count += 1
 
                 crop_top = pad_top * scale
@@ -535,17 +726,20 @@ class LightweightUpscalerManager:
         analysis = analyze_image(img, source_format=detected_fmt, has_alpha=has_alpha, is_grayscale=is_grayscale)
         analysis_ms = round((time.perf_counter() - t_analysis) * 1000, 1)
 
-        deblock_applied = False
-        deblock_strength = 0.0
-        if (
-            self.config.auto_deblock_jpeg
-            and not is_grayscale
-            and detected_fmt in ("JPEG", "JPG")
-            and analysis["blockinessScore"] >= 1.18
-            and analysis["edgeDensity"] < 0.22
-        ):
-            deblock_strength = min(0.25, (analysis["blockinessScore"] - 1.10) * 0.6)
-            deblock_applied = deblock_strength > 0.02
+        # Adapt IBP iterations conservatively for very large outputs to keep CPU fast and RAM flat
+        iterations = self.config.ibp_iterations
+        if target_w * target_h > 20_000_000:
+            iterations = min(iterations, 1)
+
+        enhance_params = _plan_upscale_enhancement(
+            analysis=analysis,
+            scale=scale,
+            base_ibp_iterations=iterations,
+            is_grayscale=is_grayscale,
+            auto_deblock_jpeg=self.config.auto_deblock_jpeg,
+            detected_fmt=detected_fmt,
+        )
+        deblock_applied = enhance_params["deblockApplied"]
 
         alpha_np: np.ndarray | None = None
         if has_alpha:
@@ -564,14 +758,6 @@ class LightweightUpscalerManager:
         else:
             work_np = np.array(img if img.mode == "RGB" else img.convert("RGB"))
 
-        if deblock_applied:
-            work_np = _apply_gentle_jpeg_deblock(work_np, deblock_strength)
-
-        # Adapt IBP iterations conservatively for very large 4x outputs to keep CPU fast and RAM flat
-        iterations = self.config.ibp_iterations
-        if target_w * target_h > 20_000_000:
-            iterations = min(iterations, 1)
-
         effective_timeout = timeout_sec or self.config.timeout_sec
         deadline = time.monotonic() + effective_timeout
 
@@ -579,7 +765,11 @@ class LightweightUpscalerManager:
             t_infer = time.perf_counter()
             try:
                 out_np, tile_count = self._upscale_array_tiled(
-                    work_np, scale=scale, iterations=iterations, deadline=deadline
+                    work_np,
+                    scale=scale,
+                    iterations=iterations,
+                    deadline=deadline,
+                    params=enhance_params,
                 )
             except MemoryError as exc:
                 gc.collect()
@@ -641,6 +831,9 @@ class LightweightUpscalerManager:
             "tileCount": tile_count,
             "ibpIterations": iterations,
             "deblockApplied": deblock_applied,
+            "noiseReductionApplied": enhance_params["noiseReductionApplied"],
+            "edgeSharpenApplied": enhance_params["edgeSharpenApplied"],
+            "upscaleParams": enhance_params,
             "analysis": analysis,
             "resources": {
                 **get_system_resources(),
